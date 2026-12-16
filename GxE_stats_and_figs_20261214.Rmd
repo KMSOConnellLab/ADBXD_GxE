@@ -1,0 +1,3503 @@
+---
+title: "AD-BXD GxE: statistics and figures"
+output:
+  html_document:
+    code_folding: hide    # code is collapsed by default; click "Code" to expand
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)  # no warnings/messages in the html
+options(dplyr.summarise.inform = FALSE)
+
+# ---- Packages (all loaded here; nothing is loaded later in the script) -------
+# Also used via :: (must be installed, not attached): car, broom
+Packages <- c("tidyverse", "ggplot2", "ggrepel", "reshape2", "data.table",
+              "plotrix", "ggpubr", "ggthemes", "gridExtra", "ggallin",
+              "multcomp", "plotly", "lme4", "lmerTest", "emmeans", 
+              "magrittr", "parameters", "effectsize", "lsmeans", "sjPlot",
+              "knitr", "kableExtra", "pheatmap")
+
+invisible(lapply(Packages, library, character.only = TRUE))
+
+# ---- Directories ----------------------------------------------------------------
+# Everything is read from / saved to subfolders of one master directory.
+
+master_dir  <- ### SET ###
+data_dir    <- file.path(master_dir, "data")     # input data files
+tables_dir  <- file.path(master_dir, "tables")   # all tables saved here
+plots_dir   <- file.path(master_dir, "plots")    # all plots saved here
+
+# LMM results (.doc tables from sjPlot::tab_model) live in a subfolder of tables/
+lmm_results_dir <- file.path(tables_dir, "lmm_results")
+
+# Create output folders if they don't exist yet
+for (d in c(tables_dir, plots_dir, lmm_results_dir)) {
+  dir.create(d, showWarnings = FALSE, recursive = TRUE)
+}
+
+# Helper: save the most recent ggplot as an editable PDF (live text, embedded
+# fonts) in plots/, e.g. save_plot("fig1b_weight", width = 7, height = 5)
+save_plot <- function(filename, plot = ggplot2::last_plot(), width = 6, height = 4) {
+  ggplot2::ggsave(file.path(plots_dir, paste0(filename, ".pdf")),
+                  plot = plot, device = cairo_pdf, width = width, height = height)
+}
+```
+
+```{r table 1}
+
+# Load strain-level data (from data/)
+data <- read.csv(file.path(data_dir, "data_strainavg.csv"))
+
+# Load individual-level data (from data/)
+data.ind <- read.csv(file.path(data_dir, "data_individual.csv"))
+
+# Column names in data.ind 
+id_col     <- "ID"          # mouse identifier
+strain_col <- "Line.short"  # strain identifier
+sex_col    <- "Sex"
+age_col    <- "AgeGrp"
+geno_col   <- "Genotype"
+diet_col   <- "Diet"
+
+# Definitions 
+# Individuals per cell = distinct mice with a non-missing value for the test.
+# Strains per cell     = distinct strains with ANY phenotyping data (any column
+#                        in pheno_cols) in that Sex x Age x Genotype x Diet cell.
+pheno_cols <- c("Weight", "Ymaze.Prct.SponAlt", "CFC.PS4", "GTT.15min", "CFM.Total")
+
+# Panel specifications 
+# col  = column in data.ind that marks a mouse as tested for this panel
+# ages = age groups (AgeGrp values) shown as columns
+panels <- list(
+  list(title = "Body weight",           col = "Weight",              ages = c("2", "6", "14")),
+  list(title = "Y-maze",                col = "Ymaze.Prct.SponAlt",  ages = c("2", "6", "14")),
+  list(title = "CFC",                   col = "CFM.Total",           ages = c("3", "6", "14")),
+  list(title = "Metabolic phenotyping", col = "GTT.15min",           ages = c("4", "6", "14"))
+)
+
+sexes     <- c("Female", "Male")
+genotypes <- c("Ntg", "5XFAD")
+diets     <- c("Chow", "HFHS")            # displayed label; data.ind uses "HFD"
+
+#filter for major ages in ymaze and cfc data
+Ages <- c("2", "3", "4", "6", "10", "14")
+
+data.ind <- filter(data.ind, AgeGrp %in% Ages)
+
+#factorize ages, diet, genotype so that they plot in the desired order
+data$AgeGrp<-factor(data$AgeBin, levels=c("Young", "Adult", "Middle"))
+data$Diet <- factor(data$Diet, levels=c("Chow", "HFD"))
+data$Genotype <-factor(data$Genotype, levels=c("Ntg", "5XFAD"))
+
+data.ind$AgeGrp <- factor(data.ind$AgeGrp, levels=c("2", "3", "4", "6", "10", "14"))
+data.ind$Diet <- factor(data.ind$Diet, levels=c("Chow", "HFD"))
+data.ind$Genotype <-factor(data.ind$Genotype, levels=c("Ntg", "5XFAD"))
+
+
+```
+
+```{r functions for individual and strain n}
+# Build one panel directly from the individual-level data:
+# rows = Genotype x Diet, columns = Sex x Age,
+# cells = "individual mice (strains)"
+make_panel <- function(spec) {
+
+  d <- data.ind |>
+    mutate(any_pheno = if_any(all_of(pheno_cols), \(x) !is.na(x)),
+           tested    = !is.na(.data[[spec$col]])) |>
+    transmute(ID       = .data[[id_col]],
+              Strain   = .data[[strain_col]],
+              Sex      = .data[[sex_col]],
+              AgeGrp   = as.character(.data[[age_col]]),
+              Genotype = .data[[geno_col]],
+              Diet     = recode(.data[[diet_col]], HFD = "HFHS"),
+              tested, any_pheno)
+
+  long <- d |>
+    filter(AgeGrp %in% spec$ages) |>
+    group_by(Genotype, Diet, Sex, AgeGrp) |>
+    summarise(n_ind = n_distinct(ID[tested]),             # individual mice tested
+              n_str = n_distinct(Strain[any_pheno]),      # strains in this cell
+              .groups = "drop") |>
+    complete(Genotype = genotypes, Diet = diets, Sex = sexes,
+             AgeGrp = spec$ages, fill = list(n_ind = 0, n_str = 0)) |>
+    mutate(cell = paste0(n_ind, " (", n_str, " strains)"))
+
+  # column order: Female ages, then Male ages
+  col_order <- paste(rep(sexes, each = length(spec$ages)), spec$ages, sep = "_")
+
+  wide <- long |>
+    mutate(key = paste(Sex, AgeGrp, sep = "_"),
+           Genotype = factor(Genotype, levels = genotypes),
+           Diet     = factor(Diet, levels = diets)) |>
+    select(Genotype, Diet, key, cell) |>
+    pivot_wider(names_from = key, values_from = cell) |>
+    arrange(Genotype, Diet) |>
+    select(Genotype, Diet, all_of(col_order)) |>
+    mutate(Genotype = as.character(Genotype), Diet = as.character(Diet))
+
+  list(wide = wide, long = mutate(long, Panel = spec$title))
+}
+
+# Render one panel as a formatted table
+render_panel <- function(spec, wide) {
+  n_age <- length(spec$ages)
+  wide |>
+    kable(col.names = c("Genotype", "Diet", rep(paste(spec$ages, "mo"), 2)),
+          caption = paste0(spec$title, ": individual, (strain) n per group"),
+          align = "llcccccc") |>
+    add_header_above(setNames(c(2, n_age, n_age), c(" ", sexes))) |>
+    collapse_rows(columns = 1, valign = "top") |>
+    kable_styling(full_width = FALSE, bootstrap_options = c("condensed"))
+}
+```
+
+
+```{r table-1, results='asis'}
+results <- lapply(panels, make_panel)
+
+for (i in seq_along(panels)) {
+  print(render_panel(panels[[i]], results[[i]]$wide))
+}
+
+cat("\n\n**Table 1.** Animal and strain numbers for each main phenotype, by sex, 5XFAD genotype, age, diet.\n")
+
+# Export all panels together (long format) for reference
+write_csv(bind_rows(lapply(results, `[[`, "long")),
+          file.path(tables_dir, "Table1_animal_strain_numbers.csv"))
+```
+
+
+```{r figure 1b and 1c, individual body weight and ymaze points}
+# (data.ind$AgeGrp is already a factor with levels 2, 3, 4, 6, 10, 14 from the "functions" chunk above;
+#  re-leveling it here without "4" turned all 4-mo mice into NA and broke Fig 3a-b)
+
+# plot individual level body weights
+ggplot(data.ind, mapping = aes(x = AgeGrp, y = Weight, group=Genotype, color=Genotype)) +
+  geom_point(position=position_jitterdodge(jitter.width = 0.4), alpha=0.2)+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + theme(plot.title=element_text(hjust=0.5)) + 
+  geom_boxplot(aes(group=interaction(Genotype, AgeGrp)), alpha=0.3, outlier.shape = NA)+
+  labs(x="Age (mo)", y="Weight (g)", title="Weight") + facet_grid(Sex~Diet)
+
+# pairwise comparisons in plots
+
+model <- lmer(
+  Weight ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Female" & Diet=="Chow")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+model <- lmer(
+  Weight ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Female" & Diet=="HFD")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+model <- lmer(
+  Weight ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Male" & Diet=="Chow")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+model <- lmer(
+  Weight ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Male" & Diet=="HFD")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+# plot individual level spontaneous alternations / ymaze performance
+
+ggplot(data.ind, mapping = aes(x = AgeGrp, y = Ymaze.Prct.SponAlt, group=Genotype, color=Genotype)) +
+  geom_point(position=position_jitterdodge(jitter.width = 0.4), alpha=0.2)+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + theme(plot.title=element_text(hjust=0.5)) + 
+  geom_boxplot(aes(group=interaction(Genotype, AgeGrp)), alpha=0.3, outlier.shape = NA)+
+  labs(x="Age (mo)", y="Spon Alt (%)", title="Ymaze") + facet_grid(Sex~Diet)
+
+# pairwise comparisons for plots 
+
+model <- lmer(
+  Ymaze.Prct.SponAlt ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Female" & Diet=="Chow")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+model <- lmer(
+  Ymaze.Prct.SponAlt ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Female" & Diet=="HFD")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+model <- lmer(
+  Ymaze.Prct.SponAlt ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Male" & Diet=="Chow")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+model <- lmer(
+  Ymaze.Prct.SponAlt ~ Genotype * AgeGrp + (1 | ID),
+  data = subset(data.ind, Sex=="Male" & Diet=="HFD")
+)
+emm <- emmeans(model, ~ Genotype | AgeGrp)
+pairs(emm, adjust = "holm")
+
+
+```
+
+
+#Figure 2A-C
+
+```{r fig 2a-c longitudinal congitive testing}
+ggplot(data, mapping = aes(x = AgeGrp, y = Ymaze.Prct.SponAlt.mean, group=interaction(Genotype, Diet), color=Genotype)) +
+  stat_summary(geom="line", fun="mean", aes(linetype=Diet))+
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1, position=position_dodge(width = 0.05))+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  scale_linetype_manual(values=c("solid", "dashed"))+
+  theme_classic() + theme(plot.title=element_text(hjust=0.5)) + 
+  labs(x="Age (mo)", y="% Spon Alt", title="Ymaze") + facet_wrap(~Sex) + coord_cartesian(ylim=c(50,70)) +
+  scale_x_discrete(expand = expansion(mult = c(0.05, 0.05)))
+
+f_ym_anova <- aov(data=subset(data, Sex=="Female"), Ymaze.Prct.SponAlt.mean ~ Genotype*AgeGrp*Diet)
+summary(f_ym_anova) # no effect of diet or interaction w/ genotype, so we will just do pairwise comparisons across ages controlling for genotype
+f_ym_anova_simplified<-aov(data=subset(data, Sex=="Female"), Ymaze.Prct.SponAlt.mean ~ AgeGrp:Genotype)
+TukeyHSD(f_ym_anova_simplified)
+m_ym_anova <- aov(data=subset(data, Sex=="Male"), Ymaze.Prct.SponAlt.mean ~ Genotype*AgeGrp*Diet)
+summary(m_ym_anova) # no effect of genotype or interactions, so we will just do pairwise comparisons across ages controlling for diet
+m_ym_anova_simplified<-aov(data=subset(data, Sex=="Male"), Ymaze.Prct.SponAlt.mean ~ AgeGrp:Diet)
+TukeyHSD(m_ym_anova_simplified)
+
+ggplot(data, mapping = aes(x = AgeGrp, y = CFC.PS4.mean, group=interaction(Genotype, Diet), color=Genotype)) +
+  stat_summary(geom="line", fun="mean", aes(linetype=Diet))+
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1, position=position_dodge(width = 0.05))+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  scale_linetype_manual(values=c("solid", "dashed"))+
+  theme_classic() + theme(plot.title=element_text(hjust=0.5)) + 
+  labs(x="Age (mo)", y="% Spon Alt", title="PS4") + facet_wrap(~Sex) + coord_cartesian(ylim=c(20,70)) +
+  scale_x_discrete(expand = expansion(mult = c(0.05, 0.05)))
+
+f_ps4_anova <- aov(data=subset(data, Sex=="Female"), CFC.PS4.mean ~ Genotype*AgeGrp*Diet)
+summary(f_ps4_anova)
+f_ps4_anova_simplified<-aov(data=subset(data, Sex=="Female"), CFC.PS4.mean ~ Genotype:AgeGrp)
+TukeyHSD(f_ps4_anova_simplified)
+m_ps4_anova <- aov(data=subset(data, Sex=="Male"), CFC.PS4.mean ~ Genotype*AgeGrp*Diet)
+summary(m_ps4_anova)
+m_ps4_anova_simplified<-aov(data=subset(data, Sex=="Male"), CFC.PS4.mean ~ Genotype:AgeGrp)
+TukeyHSD(m_ps4_anova_simplified)
+
+ggplot(data, mapping = aes(x = AgeGrp, y = CFM.Total.mean, group=interaction(Genotype, Diet), color=Genotype)) +
+  stat_summary(geom="line", fun="mean", aes(linetype=Diet))+
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1, position=position_dodge(width = 0.05))+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  scale_linetype_manual(values=c("solid", "dashed"))+
+  theme_classic() + theme(plot.title=element_text(hjust=0.5)) + 
+  labs(x="Age (mo)", y="% Spon Alt", title="CFM") + facet_wrap(~Sex) + coord_cartesian(ylim=c(20,70)) +
+  scale_x_discrete(expand = expansion(mult = c(0.05, 0.05)))
+
+f_cfm_anova <- aov(data=subset(data, Sex=="Female"), CFM.Total.mean ~ Genotype*AgeGrp*Diet)
+summary(f_cfm_anova)
+f_cfm_anova_simplified<-aov(data=subset(data, Sex=="Female"), CFM.Total.mean ~ Genotype:AgeGrp)
+TukeyHSD(f_cfm_anova_simplified)
+m_cfm_anova <- aov(data=subset(data, Sex=="Male"), CFM.Total.mean ~ Genotype*AgeGrp*Diet)
+summary(m_cfm_anova)
+m_cfm_anova_simplified<-aov(data=subset(data, Sex=="Male"), CFM.Total.mean ~ Diet:AgeGrp)
+TukeyHSD(m_cfm_anova_simplified)
+
+```
+
+# Figure 2d-e
+
+```{r fig2d-e}
+
+## Strain variation in cognitive outcomes (14 months)
+##  A  population-average 5XFAD and HFHS effects by sex (CFA, CFM, Y-maze)
+##  B  strain-specific 5XFAD effect (CFA, CFM; each sex): caterpillar plot of BLUP-based effects with 95% prediction intervals
+##  C  does a strain's susceptibility track its overall performance level?  (shrunken estimates)
+## Input : calo_bx_data_individual.csv      Output: Fig_cognition_strain_variation_R.pdf (+ CSV)
+## Tested with R 4.3.3, lme4 1.1-35, ggplot2 3.4.4, patchwork 1.2.0.
+
+if (!exists("data_dir")) data_dir <- "."
+if (!exists("FONT"))     FONT <- "Arial"        
+PURPLE <- "#5B4B9E"; RASP <- "#B02F62"; ORANGE <- "#E8A33D"; GREY <- "#9A9A9A"; INK <- "#1A1A1A"
+MIN_N <- 10                                      # strains with fewer animals of a sex are drawn faded
+
+d <- read.csv(file.path(data_dir, "data_individual.csv"), check.names = FALSE) %>%
+  dplyr::rename(Strain = `Line.short`) %>%
+  dplyr::filter(AgeGrp == 14) %>%
+  dplyr::mutate(Strain = factor(Strain),
+                g  = ifelse(Genotype == "5XFAD", 0.5, -0.5),   # 5XFAD vs Ntg
+                dt = ifelse(Diet == "HFD", 0.5, -0.5))         # HFHS vs chow
+strains <- levels(d$Strain); K <- length(strains)
+TR <- data.frame(col = c("CFC.PS4", "CFM.Total", "Ymaze.Prct.SponAlt"), name = c("CFA", "CFM", "Y-maze"))
+slab <- function(z) ifelse(z == "B6xD2", "D2", ifelse(z == "B6xD2Gpnmb", "D2G", sub("B6xBXD", "", z)))
+fmt_p <- function(p) ifelse(p < .001, formatC(p, format = "e", digits = 1), formatC(p, format = "f", digits = 3))
+ctrl <- lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5), check.conv.singular = "ignore")
+fml <- z ~ g*dt + (1|Strain) + (0+g|Strain) + (0+dt|Strain)
+fml0 <- z ~ g*dt + (1|Strain) + (0+dt|Strain)                     # no strain-specific 5XFAD effect
+
+## ---- one model per sex x trait: fixed effects, strain BLUPs, prediction variances ---------------
+fit_one <- function(sx, col, nm) {
+  x <- d[d$Sex == sx & !is.na(d[[col]]), ]; x$z <- as.numeric(scale(x[[col]]))   # trait z-scored within sex
+  fit <- lmer(fml, x, REML = FALSE, control = ctrl)
+  fit0 <- lmer(fml0, x, REML = FALSE, control = ctrl)
+  lr <- max(2 * (as.numeric(logLik(fit)) - as.numeric(logLik(fit0))), 0); p_het <- 0.5 * pchisq(lr, 1, lower.tail = FALSE)
+  vc <- as.data.frame(VarCorr(fit)); get <- function(l) vc$vcov[ifelse(is.na(vc$var1), "residual", vc$var1) == l]
+  vs <- get("(Intercept)"); vg <- get("g"); vd <- get("dt"); ve <- sigma(fit)^2
+  fe <- coef(summary(fit))
+  r <- x$z - as.vector(model.matrix(fit) %*% fixef(fit))
+  Gm <- diag(c(vs, vg, vd)); idx <- as.integer(factor(x$Strain, levels = strains))
+  U <- matrix(NA_real_, K, 3); PEV <- matrix(NA_real_, K, 3)      # BLUPs and their prediction-error variances
+  for (k in unique(idx)) {                                        # strains are independent: solve per strain
+    w <- which(idx == k); Zk <- cbind(1, x$g[w], x$dt[w])
+    Vk <- Zk %*% Gm %*% t(Zk) + diag(ve, length(w)); GZV <- Gm %*% t(Zk) %*% solve(Vk)
+    U[k, ] <- GZV %*% r[w]; PEV[k, ] <- diag(Gm - GZV %*% Zk %*% Gm)
+  }
+  both_g <- tabulate(idx[x$g > 0], K) > 0 & tabulate(idx[x$g < 0], K) > 0     # needs both genotypes
+  n_an <- tabulate(idx, K)
+  list(pop = data.frame(sex = sx, trait = nm, effect = c("5XFAD", "HFHS"),
+                        est = fe[c("g", "dt"), "Estimate"], se = fe[c("g", "dt"), "Std. Error"],
+                        n = nrow(x), sd_raw = sd(x[[col]])),
+       het = data.frame(sex = sx, trait = nm, sd_strain_effect = sqrt(vg), p_het = p_het),
+       str = data.frame(sex = sx, trait = nm, strain = strains, n = n_an, ok = both_g,
+                        base_dev = U[, 1], eff_dev = U[, 2],
+                        eff = fe["g", "Estimate"] + U[, 2],
+                        eff_se = sqrt(PEV[, 2] + fe["g", "Std. Error"]^2)))     # approx: ignores cov(beta-hat, u-hat)
+}
+res <- list()
+for (sx in c("Female", "Male")) for (i in seq_len(nrow(TR))) res[[length(res) + 1]] <- fit_one(sx, TR$col[i], TR$name[i])
+pop <- bind_rows(lapply(res, `[[`, "pop")) %>%
+  mutate(lo = est - 1.96 * se, hi = est + 1.96 * se, p = 2 * pnorm(-abs(est / se))) %>%
+  group_by(sex) %>% mutate(p_holm_within_sex = p.adjust(p, "holm")) %>% ungroup() %>%       # 6 tests per sex (3 traits x 2 effects)
+  mutate(est_raw = est * sd_raw, lo_raw = lo * sd_raw, hi_raw = hi * sd_raw)               # same effects in the trait's own units
+het <- bind_rows(lapply(res, `[[`, "het"))
+str_ <- bind_rows(lapply(res, `[[`, "str")) %>% filter(ok, !is.na(eff)) %>%
+  mutate(lo = eff - 1.96 * eff_se, hi = eff + 1.96 * eff_se, faded = n < MIN_N)
+write.csv(str_ %>% select(-ok), file.path(data_dir, "cognition_strain_effects_14mo_R.csv"), row.names = FALSE)
+write.csv(het, file.path(data_dir, "cognition_strain_heterogeneity_14mo_R.csv"), row.names = FALSE)
+write.csv(pop, file.path(data_dir, "cognition_population_effects_14mo_R.csv"), row.names = FALSE)   # panel A values
+
+th <- theme_classic(base_size = 8, base_family = FONT)
+## ---- D: population-average effects ---------------------------------------------------------------
+D <- pop %>% mutate(trait = factor(trait, levels = rev(TR$name)), effect = factor(effect, levels = c("5XFAD", "HFHS")),
+                    col = ifelse(effect == "5XFAD", RASP, ORANGE))
+plot_2D <- ggplot(D, aes(est, trait, colour = col)) +
+  geom_vline(xintercept = 0, linewidth = .3, linetype = "dashed") +
+  geom_linerange(aes(xmin = lo, xmax = hi, group = effect), position = position_dodge(.6), linewidth = .5) +
+  geom_point(aes(group = effect), position = position_dodge(.6), size = 1.9) +
+  geom_text(data = filter(D, p < .05), aes(x = hi + .04, group = effect, label = "*"), colour = INK,
+            position = position_dodge(.6), size = 3.2, vjust = .75, hjust = 0) +
+  scale_colour_identity(guide = "legend", breaks = c(RASP, ORANGE), labels = c("5XFAD effect", "HFHS effect"), name = NULL) +
+  facet_grid(. ~ sex) + labs(x = "Population-average effect (SD units; 95% CI)", y = NULL) +
+  th + theme(strip.background = element_blank(), strip.text = element_text(face = "bold", size = 8),
+             legend.position = "top", legend.key.size = unit(.3, "cm"))
+
+## ---- E: caterpillar plots of strain-specific 5XFAD effects ------------------------------------------
+cog2 <- c("CFA", "CFM"); sxs <- c("Female", "Male")
+E <- str_ %>% filter(trait %in% cog2) %>%
+  group_by(sex, trait) %>% mutate(y = rank(-eff, ties.method = "first")) %>% ungroup() %>%      # 1 = least affected (top)
+  left_join(het, by = c("sex", "trait")) %>%
+  mutate(panel = factor(paste(sex, trait, sep = " \u2013 "),
+                        levels = as.vector(outer(cog2, sxs, function(t, s) paste(s, t, sep = " \u2013 ")))[c(1, 2, 3, 4)] ),
+         strip = paste0(panel, "\nSD ", sprintf("%.2f", sd_strain_effect), ", p = ", fmt_p(p_het)))
+# facet order Female CFA, Female CFM, Male CFA, Male CFM
+ord <- c("Female \u2013 CFA", "Female \u2013 CFM", "Male \u2013 CFA", "Male \u2013 CFM")
+E$panel <- factor(paste(E$sex, E$trait, sep = " \u2013 "), levels = ord)
+strip_lab <- E %>% distinct(panel, strip) %>% arrange(panel); labs_e <- setNames(strip_lab$strip, strip_lab$panel)
+popmean <- pop %>% filter(trait %in% cog2, effect == "5XFAD") %>%
+  mutate(panel = factor(paste(sex, trait, sep = " \u2013 "), levels = ord))
+lab_pts <- E %>% group_by(panel) %>%
+  filter(strain == "B6" | y <= 3 | y >= max(y) - 2) %>% ungroup()
+plot_E <- ggplot(E, aes(eff, y)) +
+  geom_vline(xintercept = 0, linewidth = .3) +
+  geom_vline(data = popmean, aes(xintercept = est), linetype = "dashed", colour = RASP, linewidth = .4) +
+  geom_linerange(aes(xmin = lo, xmax = hi, alpha = faded), colour = RASP, linewidth = .35) +
+  geom_point(aes(alpha = faded, shape = strain == "B6"), colour = RASP, size = 1.3, stroke = .6) +
+  geom_text(data = lab_pts, aes(x = hi + .04, label = slab(as.character(strain))), hjust = 0, size = 1.9, colour = INK) +
+  scale_alpha_manual(values = c(`FALSE` = 1, `TRUE` = .3), guide = "none") +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17), guide = "none") +
+  scale_y_reverse(expand = expansion(add = 1)) +
+  facet_grid(. ~ panel, labeller = labeller(panel = labs_b)) +
+  labs(x = "Strain-specific 5XFAD effect (SD units; 95% prediction interval)", y = "Strains, ordered by effect") +
+  th + theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), strip.background = element_blank(),
+             strip.text = element_text(face = "bold", size = 7))
+
+```
+
+## Figure 3A-B
+
+```{r fig 3a-b}
+#fat mass
+
+ggplot(subset(data.ind, AgeGrp=="4"), aes(Genotype, Fat.mass, color=Genotype))+
+  geom_boxplot(outlier.shape=NA)+ 
+  scale_color_manual(values=c("black", "maroon"))  + 
+  geom_point(position=position_jitterdodge(dodge.width = 0.75, jitter.width=0.05), alpha=0.2)+
+  theme_bw()+labs(title="Fat mass - 4 mo")+
+  facet_grid(Sex~Diet) + stat_compare_means(label="p.format", hide.ns = TRUE)
+
+ggplot(subset(data.ind, AgeGrp=="6"), aes(Genotype, Fat.mass, color=Genotype))+
+  geom_boxplot(outlier.shape=NA)+ 
+  scale_color_manual(values=c("black", "maroon"))  + 
+  geom_point(position=position_jitterdodge(dodge.width = 0.75, jitter.width=0.05), alpha=0.2)+
+  theme_bw()+labs(title="Fat mass - 6 mo")+
+  facet_grid(Sex~Diet) + stat_compare_means(label="p.format", hide.ns = TRUE)
+
+ggplot(subset(data.ind, AgeGrp=="14"), aes(Genotype, Fat.mass, color=Genotype))+
+  geom_boxplot(outlier.shape=NA)+ 
+  scale_color_manual(values=c("black", "maroon"))  + 
+  geom_point(position=position_jitterdodge(dodge.width = 0.75, jitter.width=0.05), alpha=0.2)+
+  theme_bw()+labs(title="Fat mass - 14 mo")+
+  facet_grid(Sex~Diet) + stat_compare_means(label="p.format", hide.ns = TRUE)
+
+# lean mass
+ggplot(subset(data.ind, AgeGrp=="4"), aes(Genotype, Lean.mass, color=Genotype))+
+  geom_boxplot(outlier.shape=NA)+ 
+  scale_color_manual(values=c("black", "maroon"))  + 
+  geom_point(position=position_jitterdodge(dodge.width = 0.75, jitter.width=0.05), alpha=0.2)+
+  theme_bw()+labs(title="Lean mass - 4 mo")+
+  facet_grid(Sex~Diet) + stat_compare_means(label="p.format", hide.ns = TRUE)
+
+ggplot(subset(data.ind, AgeGrp=="6"), aes(Genotype, Lean.mass, color=Genotype))+
+  geom_boxplot(outlier.shape=NA)+ 
+  scale_color_manual(values=c("black", "maroon"))  + 
+  geom_point(position=position_jitterdodge(dodge.width = 0.75, jitter.width=0.05), alpha=0.2)+
+  theme_bw()+labs(title="Lean mass - 6 mo")+
+  facet_grid(Sex~Diet) + stat_compare_means(label="p.format", hide.ns = TRUE)
+
+ggplot(subset(data.ind, AgeGrp=="14"), aes(Genotype, Lean.mass, color=Genotype))+
+  geom_boxplot(outlier.shape=NA)+ 
+  scale_color_manual(values=c("black", "maroon"))  + 
+  geom_point(position=position_jitterdodge(dodge.width = 0.75, jitter.width=0.05), alpha=0.2)+
+  theme_bw()+labs(title="Lean mass - 14 mo")+
+  facet_grid(Sex~Diet) + stat_compare_means(label="p.format", hide.ns = TRUE)
+
+
+```
+
+##Figure 3c-f
+```{r fig3c-f body comp and metabolism}
+
+#rq - unadjusted
+hourly_rq <- read.csv(file.path(data_dir, "hourly_RQ.csv"))
+
+ggplot(hourly_rq, aes(x = as.factor(ZT), y = RQ_M, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Respiratory quotient",
+    x = "ZT",
+    y = "RQ"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~Timepoint)+
+  annotate('rect', xmin="12", xmax="24", ymin=0.725, ymax=0.95, alpha=.2, fill='black')
+
+# ee - unadjusted
+
+hourly_ee <- read.csv(file.path(data_dir, "hourly_EE.csv"))
+
+ggplot(hourly_ee, aes(x = as.factor(ZT), y = kcal_hr_M, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Energy expenditure",
+    x = "ZT",
+    y = "kcal/hour"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~Timepoint)+
+  annotate('rect', xmin="12", xmax="24", ymin=0.35, ymax=0.75, alpha=.2, fill='black')
+
+# rq - adjusted for body composition
+hourly_rq_adj <- read.csv(file.path(data_dir, "hourly_RQ_adj.csv"))
+
+ggplot(hourly_rq_adj, aes(x = as.factor(ZT), y = RQ_adj, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Repsiratory quotient - adj for body composition",
+    x = "ZT",
+    y = "RQ / (LM+0.2FM)"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~Timepoint)+
+  annotate('rect', xmin="12", xmax="23", ymin=0.0225, ymax=0.0451, alpha=.2, fill='black')
+
+# ee - adjusted for body composition
+hourly_ee_adj <- read.csv(file.path(data_dir, "hourly_EE_adj.csv"))
+
+ggplot(hourly_ee_adj, aes(x = as.factor(ZT), y = EE_adj, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Energy expenditure - adj for body composition",
+    x = "ZT",
+    y = "kcal/hour / (LM+0.2FM)"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~Timepoint)+
+  annotate('rect', xmin="12", xmax="24", ymin=0.01, ymax=0.031, alpha=.2, fill='black')
+
+
+```
+
+##Stats for fig3c-f
+```{r stats for fig 3c-f}
+
+# stats to show differences between genotypes within each diet
+
+#### RQ - unadjusted ####
+data_sum <- hourly_rq
+
+#4 mos
+data_4 <- data_sum[which(data_sum$Timepoint=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- data_sub$ZT
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- data_sub$ZT
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_f_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- data_sub$ZT
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+#stats for M HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_m_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mos
+data_6 <- data_sum[which(data_sum$Timepoint=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_m_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 14mos 
+data_14 <- data_sum[which(data_sum$Timepoint=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "water_cumsum_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EFODA_f_AD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_M~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_M_m_HFHS_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+### energy expenditure - unadjusted ####
+data_sum <- hourly_ee
+
+#4 mos
+data_4 <- data_sum[which(data_sum$Timepoint=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_f_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+#stats for M HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_m_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mos
+data_6 <- data_sum[which(data_sum$Timepoint=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_m_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 14mos 
+data_14 <- data_sum[which(data_sum$Timepoint=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "water_cumsum_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EFODA_f_AD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(kcal_hr_M~Genotype*Hour, data=data_sub)))
+model <- lmer(kcal_hr_M ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "kcal_hr_M_m_HFHS_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# stats for adjusted RQ
+
+#### stats ####
+data_sum <- hourly_rq_adj
+
+#4 mos
+data_4 <- data_sum[which(data_sum$Timepoint=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_f_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+#stats for M HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_m_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mos
+data_6 <- data_sum[which(data_sum$Timepoint=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_m_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 14mos 
+data_14 <- data_sum[which(data_sum$Timepoint=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "water_cumsum_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EFODA_f_AD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(RQ_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(RQ_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "RQ_adj_m_HFHS_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# stats for adjusted EE
+
+#### stats ####
+data_sum <- hourly_ee_adj
+
+#4 mos
+data_4 <- data_sum[which(data_sum$Timepoint=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_f_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+#stats for M HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_m_HFHS_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mos
+data_6 <- data_sum[which(data_sum$Timepoint=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "PedMeters_f_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_m_HFHS_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 14mos 
+data_14 <- data_sum[which(data_sum$Timepoint=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "water_cumsum_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EFODA_f_AD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$ZT)
+
+summary(aov(lm(EE_adj~Genotype*Hour, data=data_sub)))
+model <- lmer(EE_adj ~ Genotype * Hour + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "EE_adj_m_HFHS_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | Hour)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+```
+
+## Figure 4, activity, food intake, and sleep in AD-BXDs
+
+```{r fig 4}
+# Figure 4A - activity (ped meters per hour)
+hourly_activity <- read.csv(file.path(data_dir, "hourly_activity.csv"))
+
+hourly_activity$ZT <- as.numeric(hourly_activity$ZT)
+
+ggplot(hourly_activity, aes(x = as.factor(ZT), y = mean_PedMeters_hr, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Activity",
+    x = "ZT",
+    y = "Distance (cm)"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~TP)+
+  annotate('rect', xmin="12", xmax="23", ymin=0, ymax=45, alpha=.2, fill='black')
+
+# Figure 4B - cumulative food intake
+hourly_food_cumulative<-read.csv(file.path(data_dir, "hourly_food_cumsum.csv"))
+
+ggplot(hourly_food_cumulative, aes(x = as.factor(ZT), y = cum_intake_kcal, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Cumulative Food Intake",
+    x = "ZT",
+    y = "Cumulative intake (kcal)"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~TP)+
+  annotate('rect', xmin="12", xmax="23", ymin=0, ymax=22, alpha=.2, fill='black')
+
+
+#Figure 4C sleep - percent sleep per hour
+hourly_sleep <- read.csv(file.path(data_dir, "sleep_hourly.csv"))
+
+hourly_sleep$ZT <- factor(hourly_sleep$ZT, levels=c("0", "1","2","3","4","5","6","7",
+                                              "8","9","10","11","12","13","14",
+                                              "15", "16","17","18","19","20","21","22","23"))
+hourly_sleep$sleep_prct <- 100-(((3600-hourly_sleep$LLNGE_AVG)/3600)*100)
+
+ggplot(hourly_sleep, aes(x = as.factor(ZT), y = sleep_prct, color = Genotype, alpha=Diet)) +
+  stat_summary(geom="line", fun="mean", aes(group=interaction(Genotype, Diet)))+
+  labs(
+    title = "Sleep",
+    x = "ZT",
+    y = "Sleep time (%)"
+  ) +
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1,
+                position=position_jitter(width=0.1))+
+  scale_alpha_manual(values=c(.3,1))+ scale_color_manual(values=c("maroon", "black"))+
+  theme_bw() + facet_grid(Sex~Timepoint)+
+  annotate('rect', xmin="12", xmax="23", ymin=0, ymax=75, alpha=.2, fill='black')
+
+# Fig 4D, density plot and duration of sleep bouts
+
+#load dataframes with these data
+event_counts <- read.csv(file.path(data_dir, "sleep_bout_counts.csv")) 
+event_duration <- read.csv(file.path(data_dir, "sleep_bout_duration.csv")) 
+
+#factorize & subset
+event_counts$Timepoint<-as.factor(event_counts$Timepoint)
+event_counts$Diet <- factor(event_counts$Diet, levels=c("6% Extruded", "45% HFD"))
+event_counts$Genotype <-factor(event_counts$Genotype, levels=c("Ntg", "5XFAD"))
+
+event_duration$Timepoint<-as.factor(event_duration$Timepoint)
+event_duration$Diet <- factor(event_duration$Diet, levels=c("6% Extruded", "45% HFD"))
+event_duration$Genotype <-factor(event_duration$Genotype, levels=c("Ntg", "5XFAD"))
+
+event_counts_1 <- event_counts[which(event_counts$Timepoint==1),]
+event_counts_2 <- event_counts[which(event_counts$Timepoint==2),]
+event_counts_3 <- event_counts[which(event_counts$Timepoint==3),]
+
+llnge_1 <- event_duration[which(event_duration$Timepoint==1),]
+llnge_2 <- event_duration[which(event_duration$Timepoint==2),]
+llnge_3 <- event_duration[which(event_duration$Timepoint==3),]
+
+#plots - density plots
+ggplot(event_counts_1, aes(x = LLNGE_count, fill = Genotype)) +
+  geom_density(alpha = 0.4) +
+  facet_grid(Sex ~ Diet) + coord_cartesian(xlim=c(0,75))+
+  theme_bw() +
+  labs(title = "Distribution of Sleep Bouts - 4mo",
+       x = "Number of sleep bouts", y = "Proportion")+
+  scale_fill_manual(values=c("black", "maroon")) + theme(legend.position = "none")
+
+ggplot(event_counts_2, aes(x = LLNGE_count, fill = Genotype)) +
+  geom_density(alpha = 0.4) +
+  facet_grid(Sex ~ Diet) + coord_cartesian(xlim=c(0,75))+
+  theme_bw() +
+  labs(title = "Distribution of Sleep Bouts - 6mo",
+       x = "Number of sleep bouts", y = "Proportion")+
+  scale_fill_manual(values=c("black", "maroon"))+ theme(legend.position = "none")
+
+ggplot(event_counts_3, aes(x = LLNGE_count, fill = Genotype)) +
+  geom_density(alpha = 0.4) +
+  facet_grid(Sex ~ Diet) + coord_cartesian(xlim=c(0,75))+
+  theme_bw() +
+  labs(title = "Distribution of Sleep Bouts - 14mo",
+       x = "Number of sleep bouts", y = "Proportion")+
+  scale_fill_manual(values=c("black", "maroon")) + theme(legend.position = "none")
+
+
+# boxplots for average sleep bout duration - insets in Fig 4D
+ggplot(llnge_1, aes(x=Genotype, y = Durat_Sec, color = Genotype)) +
+  geom_boxplot(outlier.shape = NA) + coord_cartesian(ylim=c(0,1500))+
+  facet_grid(Sex ~ Diet) + 
+  theme_bw() + stat_compare_means(label.y=1200, label = "p.format")+
+  labs(title = "Sleep Bouts Length 4mo",
+       x = "Length of sleep bouts", y = "Duration (s)")+
+  scale_color_manual(values=c("black", "maroon")) + theme(legend.position = "none")
+
+ggplot(llnge_2, aes(x=Genotype, y = Durat_Sec, color = Genotype)) +
+  geom_boxplot(outlier.shape = NA) + coord_cartesian(ylim=c(0,1500))+
+  facet_grid(Sex ~ Diet) + 
+  theme_bw() + stat_compare_means(label.y=1200, label = "p.format")+
+  labs(title = "Sleep Bouts Length 6mo",
+       x = "Length of sleep bouts", y = "Duration (s)")+
+  scale_color_manual(values=c("black", "maroon")) + theme(legend.position = "none")
+ 
+ggplot(llnge_3, aes(x=Genotype, y = Durat_Sec, color = Genotype)) +
+  geom_boxplot(outlier.shape = NA) + coord_cartesian(ylim=c(0,1500))+
+  facet_grid(Sex ~ Diet) + 
+  theme_bw() + stat_compare_means(label.y=1200, label = "p.format")+
+  labs(title = "Sleep Bouts Length 14mo",
+       x = "Length of sleep bouts", y = "Duration (s)")+
+  scale_color_manual(values=c("black", "maroon")) + theme(legend.position = "none")
+
+```
+
+# stats for fig 4
+
+```{r stats for fig 4}
+#4A - activity
+# stats for effect of genotype
+data_sum <- read.csv(file.path(data_dir, "hourly_activity.csv"))
+# 4mo
+data_4 <- data_sum[which(data_sum$TP=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_f_HFD_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_m_HFD_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mo
+data_6 <- data_sum[which(data_sum$TP=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_f_HFD_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_m_HFD_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+
+# 14mo
+data_14 <- data_sum[which(data_sum$TP=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_f_HFD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(mean_PedMeters_hr~Genotype*ZT, data=data_sub)))
+model <- lmer(mean_PedMeters_hr ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "ped_meters_m_HFD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 4B cumulative food intake
+#4A - activity
+# stats for effect of genotype
+data_sum <- read.csv(file.path(data_dir, "hourly_food_cumsum.csv"))
+# 4mo
+data_4 <- data_sum[which(data_sum$TP=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_f_HFD_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_m_HFD_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mo
+data_6 <- data_sum[which(data_sum$TP=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_f_HFD_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_m_HFD_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+
+# 14mo
+data_14 <- data_sum[which(data_sum$TP=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_f_HFD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Chow 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M HFHS 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(cum_intake_kcal~Genotype*ZT, data=data_sub)))
+model <- lmer(cum_intake_kcal ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "cumulative_food_m_HFD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+
+# 4C - sleep percent
+# stats for effect of genotype
+
+# 4mo
+data_sum<-hourly_sleep
+data_4 <- data_sum[which(data_sum$Timepoint=="1"),]
+data_4$Diet <- factor(data_4$Diet, levels=c("6% Extruded", "45% HFD"))
+data_4$Genotype <- factor(data_4$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Ntg 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="6% Extruded"),]
+data_sub$Genotype <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$ZT)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_f_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F 5XFAD 4mo
+data_sub<-data_4[which(data_4$Sex=="Female" & data_4$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_f_HFD_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Ntg 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_m_Chow_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M 5XFAD 4mo
+data_sub<-data_4[which(data_4$Sex=="Male" & data_4$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_m_HFD_4_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+# 6mo
+data_6 <- data_sum[which(data_sum$Timepoint=="2"),]
+data_6$Diet <- factor(data_6$Diet, levels=c("6% Extruded", "45% HFD"))
+data_6$Genotype <- factor(data_6$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Ntg 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_f_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F 5XFAD 6mo
+data_sub<-data_6[which(data_6$Sex=="Female" & data_6$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_f_HFD_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Ntg 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_m_Chow_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M 5XFAD 6mo
+data_sub<-data_6[which(data_6$Sex=="Male" & data_6$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$Hour <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_m_HFD_6_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+
+# 14mo
+data_14 <- data_sum[which(data_sum$Timepoint=="3"),]
+data_14$Diet <- factor(data_14$Diet, levels=c("6% Extruded", "45% HFD"))
+data_14$Genotype <- factor(data_14$Genotype, levels=c("Ntg", "5XFAD"))
+
+#stats for F Ntg 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_f_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for F 5XFAD 14mo
+data_sub<-data_14[which(data_14$Sex=="Female" & data_14$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_f_HFD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M Ntg 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="6% Extruded"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_m_Chow_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+#stats for M 5XFAD 14mo
+data_sub<-data_14[which(data_14$Sex=="Male" & data_14$Diet=="45% HFD"),]
+data_sub$Diet <- as.numeric(data_sub$Genotype)
+data_sub$ZT <- as.factor(data_sub$Hour)
+
+summary(aov(lm(sleep_prct~Genotype*ZT, data=data_sub)))
+model <- lmer(sleep_prct ~ Genotype*ZT + (1 | ID),
+              data = data_sub)
+summary(model)
+
+tab_model(model, file = file.path(lmm_results_dir, "llnge_prct_m_HFD_14_lmm.doc"))
+emms <- emmeans(model, ~ Genotype | ZT)
+pw<-pairs(emms, adjust="tukey")
+summary(pw)
+
+
+## stats for differences in distributions
+per_mouse <- event_counts %>%
+  filter(Genotype %in% c("5XFAD", "Ntg")) %>%
+  group_by(ID, Sex, Genotype, Diet, Timepoint) %>%
+  summarise(mean_LLNGE = mean(LLNGE_count, na.rm = TRUE), .groups = "drop")
+
+# --- Step 2: nest by Sex x Diet x Timepoint, run Wilcoxon test on each subset ---
+results <- per_mouse %>%
+  group_by(Sex, Diet, Timepoint) %>%
+  nest() %>%
+  mutate(
+    n_5XFAD = map_int(data, ~ sum(.x$Genotype == "5XFAD")),
+    n_Ntg   = map_int(data, ~ sum(.x$Genotype == "Ntg")),
+    test    = map(data, ~ tryCatch(
+      wilcox.test(mean_LLNGE ~ Genotype, data = .x),
+      error = function(e) NULL
+    )),
+    p_value = map_dbl(test, ~ if (is.null(.x)) NA_real_ else .x$p.value)
+  ) %>%
+  select(Sex, Diet, Timepoint, n_5XFAD, n_Ntg, p_value) %>%
+  ungroup() %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  arrange(p_value)
+
+print(results, n = Inf)
+```
+
+## Figure 5A-B: trait correlations and variance components
+
+```{r fig5}
+
+if (!exists("data_dir")) data_dir <- "."
+if (!exists("FONT"))     FONT <- "sans"      # "Arial"/"Helvetica" if installed
+if (!exists("P"))        P <- 1000           # permutations (200 gives ~1-2 borderline strains that change between seeds)
+set.seed(7)
+PURPLE <- "#5B4B9E"; RASP <- "#B02F62"; ORANGE <- "#E8A33D"; GREY <- "#DCDCDC"; INK <- "#1A1A1A"
+tint <- function(col, f) { r <- col2rgb(col)/255; rgb(r[1]+(1-r[1])*f, r[2]+(1-r[2])*f, r[3]+(1-r[3])*f) }
+X <- "\u00d7"
+MOD <- c(size = "#2A7FA8", energy = "#6FAF7A", glucose = "#D98BBE", motor = "#8A8A8A", cog = "#4A7C7E")
+MODLAB <- c(size = "Body size & composition", energy = "Energy balance & behavior", glucose = "Glucose",
+            motor = "Sensorimotor", cog = "Cognition")
+
+## ---- data (14 months only) ---------------------------------------------------
+d <- read.csv(file.path(data_dir, "data_individual.csv"), check.names = FALSE) %>%
+  dplyr::rename(Strain = `Line.short`) %>%
+  dplyr::filter(AgeGrp == 14) %>%
+  dplyr::mutate(Strain = factor(Strain),
+                g  = ifelse(Genotype == "5XFAD", 0.5, -0.5),
+                dt = ifelse(Diet == "HFD", 0.5, -0.5),
+                s  = ifelse(Sex == "Male", 0.5, -0.5))
+strains <- levels(d$Strain); n_str_total <- length(strains)
+TR <- data.frame(
+  col = c("Weight", "Fat.mass", "Lean.mass", "RQ", "REE", "food_24hrtotal", "activity_24hrtotal", "sleep_24hrtotal",
+          "GTT.0min", "GTT.AUC.baseline.normalized", "Sensorimotor_composite", "Ymaze.Distance", "Ymaze.Prct.SponAlt",
+          "CFC.PS4", "CFM.Total"),
+  name = c("Body weight", "Fat mass", "Lean mass", "RQ", "Energy expenditure (adj.)", "Food intake", "Activity", "Sleep",
+           "Fasting glucose", "GTT AUC", "Sensorimotor", "Y-maze distance", "Y-maze alternation", "CFA", "CFM"),
+  module = c("size", "size", "size", "energy", "energy", "energy", "energy", "energy", "glucose", "glucose",
+             "motor", "motor", "cog", "cog", "cog"), stringsAsFactors = FALSE)
+COVS <- list(REE = c("Lean.mass", "Fat.mass"))      # energy expenditure adjusted by covariates, not by ratio
+cv_of    <- function(col) if (col %in% names(COVS)) COVS[[col]] else character(0)
+cv_names <- function(cv) if (length(cv)) paste0("cov_", gsub("\\.", "_", cv)) else character(0)
+cv_term  <- function(cv) if (length(cv)) paste0(" + ", paste(cv_names(cv), collapse = " + ")) else ""
+prep <- function(df, col) {
+  cv <- cv_of(col); keep <- !is.na(df[[col]])
+  for (v in cv) keep <- keep & !is.na(df[[v]])
+  x <- df[keep, , drop = FALSE]
+  x$z <- as.numeric(scale(x[[col]]))
+  for (v in cv) x[[cv_names(v)]] <- as.numeric(scale(x[[v]]))
+  x
+}
+ctrl <- lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5), check.conv.singular = "ignore")
+
+## ---- A: correlations of strain means of residuals -----------------------------
+Rm <- sapply(seq_len(nrow(TR)), function(i) {
+  x <- prep(d, TR$col[i])
+  fit <- lm(as.formula(paste0("z ~ Sex*Genotype*Diet", cv_term(cv_of(TR$col[i])))), x)
+  x$res <- resid(fit)
+  m <- tapply(x$res, x$Strain, mean); n <- tapply(x$res, x$Strain, length)
+  m[is.na(n) | n < 3] <- NA; as.numeric(m[strains])
+})
+colnames(Rm) <- TR$name; rownames(Rm) <- strains
+Cm <- cor(Rm, use = "pairwise.complete.obs"); Cm0 <- Cm; Cm0[is.na(Cm0)] <- 0
+tord <- hclust(as.dist(1 - abs(Cm0)), "average")$order
+tn <- TR$name[tord]; Cm <- Cm[tn, tn]; nT <- length(tn)
+modof <- setNames(TR$module, TR$name)
+
+## ---- B: sexes-combined variance partition per trait -----------------------------
+B <- bind_rows(lapply(seq_len(nrow(TR)), function(i) {
+  x <- prep(d, TR$col[i]); cv <- cv_of(TR$col[i])
+  f <- as.formula(paste0("z ~ s*g*dt", cv_term(cv), " + (1|Strain) + (0+s|Strain) + (0+g|Strain) + (0+dt|Strain)"))
+  fit <- lmer(f, x, REML = FALSE, control = ctrl)
+  vc <- as.data.frame(VarCorr(fit)); get <- function(l) vc$vcov[ifelse(is.na(vc$var1), "residual", vc$var1) == l]
+  comp <- c(Fixed = var(as.vector(model.matrix(fit) %*% fixef(fit))), Strain = get("(Intercept)"),
+            Sx = .25 * get("s"), Gx = .25 * get("g"), Dx = .25 * get("dt"), Residual = sigma(fit)^2)
+  cell_n <- as.vector(table(x$Strain, x$Sex, x$Genotype, x$Diet)); cell_n <- cell_n[cell_n > 0]
+  data.frame(trait = TR$name[i], n = nrow(x), cell_median = median(cell_n), t(100 * comp / sum(comp)))
+}))
+colnames(B)[4:9] <- c("Fixed", "Strain", paste0("Strain ", X, " sex"), paste0("Strain ", X, " genotype"),
+                       paste0("Strain ", X, " diet"), "Residual")
+write.csv(B, file.path(data_dir, "fig5_trait_variance_partition_14mo_R.csv"), row.names = FALSE)
+
+## ---- C: per-sex BLUPs (analytic, strain-blocked) + permutation null -------------------
+## y = Xb + strain + strain*g + strain*dt + e. Observations from different strains are independent, so
+## BLUP solves are done per strain (fast). Variance components are held at their ML estimates.
+blups_fixed_vc <- function(idx, r, g, dt, vs, vg, vd, ve) {
+  out <- matrix(0, n_str_total, 3, dimnames = list(NULL, c("base", "geno", "diet")))
+  for (k in unique(idx)) {
+    w <- which(idx == k); n <- length(w); gk <- g[w]; dk <- dt[w]
+    Vk <- vs * matrix(1, n, n) + vg * tcrossprod(gk) + vd * tcrossprod(dk) + diag(ve, n)
+    a <- solve(Vk, r[w])
+    out[k, ] <- c(vs * sum(a), vg * sum(gk * a), vd * sum(dk * a))
+  }
+  out
+}
+blk <- c("base", "geno", "diet"); sexes <- c("Female", "Male")
+if (!exists("JOINT")) JOINT <- TRUE   # TRUE: one shuffle of animals shared by all traits (keeps trait correlations); FALSE: independent shuffle per trait
+n_sex <- table(d$Sex, d$Strain)                                     # animals per sex x strain at 14 mo
+BL <- list(); SS <- list(); CNT <- list()
+for (sx in sexes) {
+  lown <- n_sex[sx, strains] < 10                                   # <10 animals of this sex -> masked
+  dsx <- d[d$Sex == sx, ]; dsx$aid <- seq_len(nrow(dsx))            # animal index within sex
+  for (b in blk) { key <- paste(sx, b); SS[[key]] <- matrix(0, P, n_str_total); CNT[[key]] <- numeric(n_str_total); BL[[key]] <- matrix(NA_real_, n_str_total, nrow(TR)) }
+  FIT <- vector("list", nrow(TR))
+  for (i in seq_len(nrow(TR))) {                                    # 1) fit each trait once, get observed BLUPs
+    x <- prep(dsx, TR$col[i]); cv <- cv_of(TR$col[i])
+    f <- as.formula(paste0("z ~ g*dt", cv_term(cv), " + (1|Strain) + (0+g|Strain) + (0+dt|Strain)"))
+    fit <- lmer(f, x, REML = FALSE, control = ctrl)
+    vc <- as.data.frame(VarCorr(fit)); get <- function(l) vc$vcov[ifelse(is.na(vc$var1), "residual", vc$var1) == l]
+    vs <- get("(Intercept)"); vg <- get("g"); vd <- get("dt"); ve <- sigma(fit)^2
+    r <- x$z - as.vector(model.matrix(fit) %*% fixef(fit))
+    idx <- as.integer(factor(x$Strain, levels = strains)); g <- x$g; dt <- x$dt
+    obs <- blups_fixed_vc(idx, r, g, dt, vs, vg, vd, ve)
+    has <- cbind(base = tabulate(idx, n_str_total) > 0,
+                 geno = tabulate(idx[g > 0], n_str_total) > 0 & tabulate(idx[g < 0], n_str_total) > 0,
+                 diet = tabulate(idx[dt > 0], n_str_total) > 0 & tabulate(idx[dt < 0], n_str_total) > 0) & !lown
+    obs[!has] <- NA
+    for (b in blk) { BL[[paste(sx, b)]][, i] <- obs[, b]; CNT[[paste(sx, b)]] <- CNT[[paste(sx, b)]] + has[, b] }
+    FIT[[i]] <- list(r = r, idx = idx, g = g, dt = dt, aid = x$aid, vc = c(vs, vg, vd, ve), has = has,
+                     cell = (g > 0) * 2 + (dt > 0))
+    cat(sx, TR$name[i], "fitted\n")
+  }
+  idx_all <- as.integer(factor(dsx$Strain, levels = strains)); cell_all <- (dsx$g > 0) * 2 + (dsx$dt > 0)
+  for (p in seq_len(P)) {                                           # 2) permutation null for the across-trait RMS
+    pall <- idx_all                                                 # JOINT: shuffle strain labels of ANIMALS within genotype x diet cells once,
+    for (cl in unique(cell_all)) { w <- which(cell_all == cl); pall[w] <- idx_all[w][sample.int(length(w))] }   # then every trait uses the same permuted labels
+    for (i in seq_len(nrow(TR))) {
+      F_ <- FIT[[i]]
+      if (JOINT) pidx <- pall[F_$aid] else {                        # independent shuffle per trait (anti-conservative: ignores trait correlations)
+        pidx <- F_$idx
+        for (cl in unique(F_$cell)) { w <- which(F_$cell == cl); pidx[w] <- F_$idx[w][sample.int(length(w))] }
+      }
+      nb <- blups_fixed_vc(pidx, F_$r, F_$g, F_$dt, F_$vc[1], F_$vc[2], F_$vc[3], F_$vc[4])
+      for (b in blk) { v <- nb[, b]^2; v[!F_$has[, b]] <- 0; SS[[paste(sx, b)]][p, ] <- SS[[paste(sx, b)]][p, ] + v }
+    }
+  }
+}
+## ---- guard: every strain-length object must have one entry per strain --------------------------
+stopifnot("n_str_total does not equal the number of strains: another object with that name, or `strains`, was overwritten. Restart R and source the whole script from the top." = n_str_total == length(strains))
+for (key in names(BL)) stopifnot(
+  "BL, SS or CNT has a different number of strains than `strains`. Restart R and source the whole script from the top." =
+    nrow(BL[[key]]) == length(strains) && ncol(SS[[key]]) == length(strains) && length(CNT[[key]]) == length(strains))
+dist <- bind_rows(lapply(sexes, function(sx) bind_rows(lapply(blk, function(b) {
+  key <- paste(sx, b); cnt <- CNT[[key]]; ok <- cnt > 0
+  obs <- sqrt(rowMeans(BL[[key]]^2, na.rm = TRUE)); obs[!ok] <- NA
+  nullr <- sqrt(sweep(SS[[key]], 2, pmax(cnt, 1), "/")); nullr[, !ok] <- NA
+  data.frame(sex = sx, block = b, strain = strains, rms = obs,
+             null99 = apply(nullr, 2, quantile, .99, na.rm = TRUE), null_med = apply(nullr, 2, median, na.rm = TRUE),
+             p = (1 + colSums(sweep(nullr, 2, obs, ">="), na.rm = TRUE)) / (P + 1))
+}))))
+dist$p[is.na(dist$rms)] <- NA
+write.csv(dist, file.path(data_dir, "fig5_strain_distinctness_14mo_R.csv"), row.names = FALSE)
+score <- dist %>% mutate(r = rms / null_med) %>% group_by(strain) %>% summarise(s = mean(r, na.rm = TRUE))
+sorder <- strains[order(-score$s[match(strains, score$strain)])]
+slab <- function(z) ifelse(z == "B6xD2", "D2", ifelse(z == "B6xD2Gpnmb", "D2G", sub("B6xBXD", "", z)))
+blup_long <- bind_rows(lapply(sexes, function(sx) bind_rows(lapply(blk, function(b) {
+  M <- BL[[paste(sx, b)]]; colnames(M) <- TR$name
+  data.frame(sex = sx, block = b, strain = strains, M, check.names = FALSE) %>%
+    pivot_longer(all_of(TR$name), names_to = "trait", values_to = "blup")
+}))))
+write.csv(blup_long, file.path(data_dir, "fig5_strain_BLUPs_14mo_R.csv"), row.names = FALSE)
+
+## ---- plotting -------------------------------------------------------------------------
+th <- theme_classic(base_size = 8, base_family = FONT)
+# A: lower triangle
+Adf <- expand.grid(i = seq_len(nT), j = seq_len(nT)) %>% filter(j <= i) %>%
+  mutate(r = Cm[cbind(i, j)], row = factor(tn[i], levels = rev(tn)), col = factor(tn[j], levels = tn))
+pA <- ggplot(Adf, aes(col, row, fill = r)) + geom_tile(colour = "white", linewidth = .2) +
+  scale_fill_gradient2(low = "#3E2A8C", mid = "white", high = "#F0A030", limits = c(-1, 1), name = "r") +
+  annotate("text", x = 7, y = seq(nT - 1, by = -1, length.out = 5), hjust = 0,
+           label = paste0("\u25A0 ", MODLAB), colour = unname(MOD), size = 2.2) +
+  labs(title = "Trait correlations across strains", x = NULL, y = NULL) +
+  th + theme(axis.text.x = element_blank(), axis.ticks = element_blank(), axis.line = element_blank(),
+             axis.text.y = element_text(colour = rev(unname(MOD[modof[tn]])), size = 6.5),
+             legend.position = "top", legend.key.height = unit(.25, "cm"), legend.key.width = unit(.9, "cm"),
+             plot.title = element_text(size = 7.5, face = "bold"))
+# B: variance partition, same row order as A
+bl <- c("Fixed", "Strain", paste0("Strain ", X, " sex"), paste0("Strain ", X, " genotype"), paste0("Strain ", X, " diet"), "Residual")
+bcol <- setNames(c("#555555", PURPLE, tint(PURPLE, .5), RASP, ORANGE, GREY), bl)
+Bl <- B %>% pivot_longer(all_of(bl), names_to = "component", values_to = "pct") %>%
+  mutate(component = factor(component, levels = rev(bl)), trait = factor(trait, levels = rev(tn)))
+Blab <- B %>% mutate(trait = factor(trait, levels = rev(tn)), lab = paste0(n, ifelse(cell_median <= 2.5, "\u2020", "")))
+pB <- ggplot(Bl, aes(pct, trait, fill = component)) + geom_col(width = .78, colour = "white", linewidth = .2) +
+  geom_text(data = Blab, aes(x = 102, y = trait, label = lab), inherit.aes = FALSE, hjust = 0, size = 2.2, colour = "grey30") +
+  scale_fill_manual(values = bcol, breaks = bl, name = NULL) +
+  scale_x_continuous(expand = expansion(mult = c(0, .12)), breaks = seq(0, 100, 20)) + coord_cartesian(xlim = c(0, 100), clip = "off") +
+  labs(x = "% of total variance (sexes combined)", y = NULL, title = "Variance partition by trait (n animals at right)") +
+  th + theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), legend.position = "top",
+             legend.key.size = unit(.28, "cm"), legend.text = element_text(size = 6), plot.title = element_text(size = 7.5, face = "bold")) +
+  guides(fill = guide_legend(nrow = 3))
+# C: heatmaps (scaled per block so one colour scale serves all columns) + distinctness bars
+bcols <- c(base = PURPLE, geno = RASP, diet = ORANGE)
+vmax <- sapply(blk, function(b) max(quantile(abs(blup_long$blup[blup_long$block == b]), .98, na.rm = TRUE), 1e-3))
+blab <- c(base = sprintf("Strain baseline\n(colour range \u00b1%.1f SD)", vmax["base"]),
+          geno = sprintf("Strain-specific 5XFAD effect\n(colour range \u00b1%.1f SD)", vmax["geno"]),
+          diet = sprintf("Strain-specific HFHS effect\n(colour range \u00b1%.1f SD)", vmax["diet"]))
+sord_levels <- slab(sorder)
+heat_plot <- function(sx) {
+  H <- blup_long %>% filter(sex == sx) %>%
+    mutate(v = pmax(pmin(blup / vmax[block], 1), -1), block = factor(block, levels = blk, labels = blab[blk]),
+           trait = factor(trait, levels = rev(tn)), strain = factor(slab(strain), levels = sord_levels))
+  ggplot(H, aes(strain, trait, fill = v)) + geom_tile() +
+    facet_grid(. ~ block) +
+    scale_fill_gradient2(low = "#3E2A8C", mid = "white", high = "#F0A030", limits = c(-1, 1), na.value = "#EDEDED",
+                         name = "BLUP / column max", breaks = c(-1, 0, 1)) +
+    labs(x = NULL, y = sx) + th +
+    theme(axis.text.x = element_blank(), axis.ticks = element_blank(), axis.line = element_blank(),
+          axis.text.y = element_text(colour = rev(unname(MOD[modof[tn]])), size = 6),
+          axis.title.y = element_text(face = "bold", size = 9), strip.background = element_blank(),
+          strip.text = if (sx == "Female") element_text(face = "bold", size = 7) else element_blank(),
+          legend.position = if (sx == "Female") "top" else "none", legend.key.height = unit(.2, "cm"),
+          legend.key.width = unit(.8, "cm"))
+}
+bar_plot <- function(sx, last = FALSE) {
+  D <- dist %>% filter(sex == sx) %>%
+    mutate(rms = ifelse(is.na(rms), 0, rms), strain = factor(slab(strain), levels = sord_levels), fillc = ifelse(!is.na(p) & p <= .01, bcols[block], sapply(bcols[block], tint, f = .55)),
+           block = factor(block, levels = blk, labels = blab[blk]))
+  ggplot(D, aes(strain, rms)) + geom_col(aes(fill = fillc), width = .8, na.rm = TRUE) + scale_fill_identity() +
+    geom_segment(aes(x = as.numeric(strain) - .4, xend = as.numeric(strain) + .4, y = null99, yend = null99), linewidth = .3, na.rm = TRUE) +
+    facet_grid(. ~ block) + labs(x = NULL, y = "RMS BLUP") + th +
+    theme(strip.text = element_blank(), strip.background = element_blank(),
+          axis.text.x = if (last) element_text(angle = 90, vjust = .5, hjust = 1, size = 4.6) else element_blank(),
+          axis.ticks.x = element_blank(), axis.text.y = element_text(size = 5.5), axis.title.y = element_text(size = 6),
+          plot.margin = margin(2, 5, if (last) 16 else 2, 5))
+}
+top <- (pA | pB) + plot_layout(widths = c(1, .9))
+bottom <- heat_plot("Female") / bar_plot("Female") / heat_plot("Male") / bar_plot("Male", TRUE) +
+  plot_layout(heights = c(nT, 6, nT, 6))
+fig <- top / bottom + plot_layout(heights = c(.33, 1)) + plot_annotation(tag_levels = list(c("A", "B", "C"))) &
+  theme(plot.tag = element_text(face = "bold", size = 12))
+ggsave(file.path(data_dir, "Fig5_strain_trait_variance_R.pdf"), fig, width = 7.4, height = 11.2, device = cairo_pdf)
+cat("wrote Fig5_strain_trait_variance_R.pdf\n")
+
+
+```
+
+
+
+## Supplemental Figure 1A - percent variance explained by Age, Diet, Sex, Strain, Genotype, and an interaction
+
+```{r fig1B, message=FALSE, warning=FALSE}
+#### Figure 1. percent variance explained####
+#Performing ANOVA and plotting proportion of sum of squares for each factor
+
+#Body weight
+weight_lm<-lm(data=data.ind, Weight ~ Line.short+Diet+Genotype+Sex+AgeGrp+
+                Line.short:Diet+Line.short:Genotype+Line.short:AgeGrp+Line.short:Sex+
+                Diet:Genotype+Diet:AgeGrp+Diet:Sex+
+                Genotype:AgeGrp+Genotype:Sex+
+                Sex:AgeGrp)
+weight_aov<-car::Anova(weight_lm, type=3, singular.ok=TRUE)
+weight_factors<-broom::tidy(weight_aov)
+weight_factors <- weight_factors[-16,]
+
+weight_factors <- weight_factors %>% 
+  arrange(desc(term)) %>%
+  mutate(prop = round((sumsq / sum(weight_factors$sumsq) *100),digits=2)) %>%
+  mutate(ypos = cumsum(prop)- 0.5*prop )
+print(weight_factors)
+write.csv(weight_factors, file.path(tables_dir, "weight_aov.csv"), row.names=FALSE)
+
+ggplot(weight_factors, aes(x="", y=sumsq, fill=term)) +
+  geom_bar(stat="identity", width=1, color="white") +
+  coord_polar("y", start=0) + theme_void() + 
+  geom_text_repel(aes(label = prop), position = position_stack(vjust = 0.5)) +
+  # scale_fill_brewer(palette="Dark2") + 
+  labs(title="Weight - proportion of var expl")
+
+#Y-maze percent spon alt
+YMaze_lm<-lm(data=data.ind, Ymaze.Prct.SponAlt ~ Line.short+Diet+Genotype+Sex+AgeGrp+
+                Line.short:Diet+Line.short:Genotype+Line.short:AgeGrp+Line.short:Sex+
+                Diet:Genotype+Diet:AgeGrp+Diet:Sex+
+                Genotype:AgeGrp+Genotype:Sex+
+                Sex:AgeGrp)
+YMaze_aov<-car::Anova(YMaze_lm, type=3, singular.ok=TRUE)
+YMaze_factors<-broom::tidy(YMaze_aov)
+YMaze_factors <- YMaze_factors[-16,]
+
+YMaze_factors <- YMaze_factors %>% 
+  arrange(desc(term)) %>%
+  mutate(prop = round((sumsq / sum(YMaze_factors$sumsq) *100),digits=2)) %>%
+  mutate(ypos = cumsum(prop)- 0.5*prop )
+write.csv(YMaze_factors, file.path(tables_dir, "ym_aov.csv"), row.names=FALSE)
+
+ggplot(YMaze_factors, aes(x="", y=sumsq, fill=term)) +
+  geom_bar(stat="identity", width=1, color="white") +
+  coord_polar("y", start=0) + theme_void() + 
+  geom_text_repel(aes(label = prop), position = position_stack(vjust = 0.5)) +
+  # scale_fill_brewer(palette="Dark2") + 
+  labs(title="YMaze - proportion of var expl")
+
+#ps4
+PS4_lm<-lm(data=data.ind, CFC.PS4 ~ Line.short+Diet+Genotype+Sex+AgeGrp+
+                Line.short:Diet+Line.short:Genotype+Line.short:AgeGrp+Line.short:Sex+
+                Diet:Genotype+Diet:AgeGrp+Diet:Sex+
+                Genotype:AgeGrp+Genotype:Sex+
+                Sex:AgeGrp)
+PS4_aov<-car::Anova(PS4_lm, type=3, singular.ok=TRUE)
+PS4_factors<-broom::tidy(PS4_aov)
+PS4_factors <- PS4_factors[-16,]
+
+PS4_factors <- PS4_factors %>% 
+  arrange(desc(term)) %>%
+  mutate(prop = round((sumsq / sum(PS4_factors$sumsq) *100),digits=2)) %>%
+  mutate(ypos = cumsum(prop)- 0.5*prop )
+write.csv(PS4_factors, file.path(tables_dir, "cfa_aov.csv"), row.names=FALSE)
+
+ggplot(PS4_factors, aes(x="", y=sumsq, fill=term)) +
+  geom_bar(stat="identity", width=1, color="white") +
+  coord_polar("y", start=0) + theme_void() + 
+  geom_text_repel(aes(label = prop), position = position_stack(vjust = 0.5)) +
+  # scale_fill_brewer(palette="Dark2") + 
+  labs(title="PS4 - proportion of var expl")
+
+ #cfm
+#Body weight
+CFM_lm<-lm(data=data.ind, CFM.Total ~ Line.short+Diet+Genotype+Sex+AgeGrp+
+                Line.short:Diet+Line.short:Genotype+Line.short:AgeGrp+Line.short:Sex+
+                Diet:Genotype+Diet:AgeGrp+Diet:Sex+
+                Genotype:AgeGrp+Genotype:Sex+
+                Sex:AgeGrp)
+CFM_aov<-car::Anova(CFM_lm, type=3, singular.ok=TRUE)
+CFM_factors<-broom::tidy(CFM_aov)
+CFM_factors <- CFM_factors[-16,]
+
+CFM_factors <- CFM_factors %>% 
+  arrange(desc(term)) %>%
+  mutate(prop = round((sumsq / sum(CFM_factors$sumsq) *100),digits=2)) %>%
+  mutate(ypos = cumsum(prop)- 0.5*prop )
+write.csv(CFM_factors, file.path(tables_dir, "cfm_aov.csv"), row.names=FALSE)
+
+ggplot(CFM_factors, aes(x="", y=sumsq, fill=term)) +
+  geom_bar(stat="identity", width=1, color="white") +
+  coord_polar("y", start=0) + theme_void() + 
+  geom_text_repel(aes(label = prop), position = position_stack(vjust = 0.5)) +
+  # scale_fill_brewer(palette="Dark2") + 
+  labs(title="CFM - proportion of var expl")
+
+```
+
+## Supplemental fig 1B 
+
+```{r supp fig 1b}
+#survival and elisa plots
+data_14<-subset(data, AgeBin=="Middle")
+
+ggplot(data_14, aes(Diet, Prct_Alive_14mo))+
+  stat_compare_means(label="p.signif", hide.ns = TRUE) + 
+  # geom_violin(draw_quantiles=c(0.25,0.5,0.75)) +
+  geom_boxplot()+
+  geom_line(aes(group=Line.short), color="gray", alpha=0.5)+
+  # stat_summary(fun.data="mean_se", size=.6)+
+  geom_jitter(width=0.02, aes(color=Genotype))+ scale_color_manual(values=c("black", "maroon"))+ 
+  facet_grid(Genotype~Sex) +theme_bw() +
+  theme(legend.position = "none")
+
+a<-ggplot(data_14, aes(Diet, Prct_Alive_14mo, text=Line.short))+
+  stat_compare_means(label="p.signif", hide.ns = TRUE) + 
+  # geom_violin(draw_quantiles=c(0.25,0.5,0.75)) +
+  geom_boxplot()+
+  geom_line(aes(group=Line.short), color="gray", alpha=0.5)+
+  # stat_summary(fun.data="mean_se", size=.6)+
+  geom_jitter(width=0.02, aes(color=Genotype))+ scale_color_manual(values=c("black", "maroon"))+ 
+  facet_grid(Genotype~Sex) +theme_classic() +
+  theme(legend.position = "none")
+ggplotly(a)
+
+ggplot(subset(data_14, Genotype=="5XFAD"), aes(Diet, AB_ELISA.mean))+
+  geom_boxplot(outlier.shape=NA, width=.5, color="maroon") +
+  geom_line(aes(group=Line.short), color="gray", alpha=0.5)+
+  # stat_summary(fun.data="mean_se", size=.6)+
+  geom_jitter(width=0.02, color="maroon")+ 
+  stat_compare_means(label="p.signif", hide.ns = TRUE) + facet_grid(Genotype~Sex) +theme_bw() +
+  theme(legend.position = "none")
+
+b<-ggplot(subset(data_14, Genotype=="5XFAD"), aes(Diet, AB_ELISA.mean, text=Line.short))+
+  geom_boxplot(outlier.shape=NA, width=.5, color="maroon") +
+  geom_line(aes(group=Line.short), color="gray", alpha=0.5)+
+  # stat_summary(fun.data="mean_se", size=.6)+
+  geom_jitter(width=0.02, color="maroon")+ 
+  stat_compare_means(label="p.signif", hide.ns = TRUE) + facet_grid(Genotype~Sex) +theme_classic() +
+  theme(legend.position = "none")
+ggplotly(b)
+```
+
+##Supplemental fig 2 - needs cleaning
+```{r supp fig 2 b6 trajectories}
+ggplot(data, mapping = aes(x = AgeGrp, y = Ymaze.Prct.SponAlt.mean, group=interaction(Genotype, Diet), color=Genotype)) +
+  stat_summary(geom="line", fun="mean", aes(linetype=Diet))+
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1, position=position_dodge(width = 0.05))+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  scale_linetype_manual(values=c("solid", "dashed"))+
+  theme_classic() + theme(plot.title=element_text(hjust=0.5)) + 
+  labs(x="Age (mo)", y="% Spon Alt", title="Ymaze") + facet_wrap(~Sex) + coord_cartesian(ylim=c(50,70)) +
+  scale_x_discrete(expand = expansion(mult = c(0.05, 0.05)))
+
+#body weight
+ggplot(subset(data.ind, Line.short=="B6" & AgeGrp %in% c(3,6,14)), aes(AgeGrp, Weight, color=Genotype))+
+  stat_summary(fun.data="mean_se", size=1, position=position_dodge(width = 0.5))+ 
+  geom_point(alpha = 0.3, position=position_jitterdodge(jitter.width=0.1,dodge.width = 0.5), aes(group=Genotype))+
+  scale_color_manual(values=c("black", "maroon")) + facet_grid(Sex~Diet) +
+  labs(title="B6", y="Body weight(g)", x="Age")+ 
+  theme_bw()  + stat_compare_means(aes(group=Genotype), label="p.format", hide.ns=TRUE) + theme(legend.position = "none")
+
+#ymaze
+ggplot(subset(data.ind, Line.short=="B6" & AgeGrp %in% c(3,6,14)), aes(AgeGrp, Ymaze.Prct.SponAlt, color=Genotype))+
+  stat_summary(fun.data="mean_se", size=1, position=position_dodge(width = 0.5))+ 
+  geom_point(alpha = 0.3, position=position_jitterdodge(jitter.width=0.1,dodge.width = 0.5), aes(group=Genotype))+
+  scale_color_manual(values=c("black", "maroon")) + facet_grid(Sex~Diet) +
+  coord_cartesian(ylim=c(0,100))+
+  labs(title="B6", y="Correct alternations (%)", x="Age")+ 
+  theme_bw()  + stat_compare_means(aes(group=Genotype), label="p.format", hide.ns=TRUE) + theme(legend.position = "none")
+
+#cfa
+ggplot(subset(data.ind, Line.short=="B6" & AgeGrp %in% c(3,6,14)), aes(AgeGrp, CFC.PS4, color=Genotype))+
+  stat_summary(fun.data="mean_se", size=1, position=position_dodge(width = 0.5))+ 
+  geom_point(alpha = 0.3, position=position_jitterdodge(jitter.width=0.1,dodge.width = 0.5), aes(group=Genotype))+
+  scale_color_manual(values=c("black", "maroon")) + facet_grid(Sex~Diet) +
+  labs(title="B6", y="Memory recall (%)", x="Age")+ 
+  theme_bw() + theme(legend.position = "none") + stat_compare_means(aes(group=Genotype), label="p.format", hide.ns=TRUE) 
+
+#cfm
+ggplot(subset(data.ind, Line.short=="B6" & AgeGrp %in% c(3,6,14)), aes(AgeGrp, CFM.Total, color=Genotype))+
+  stat_summary(fun.data="mean_se", size=1, position=position_dodge(width = 0.5))+ 
+  geom_point(alpha = 0.3, position=position_jitterdodge(jitter.width=0.1,dodge.width = 0.5), aes(group=Genotype))+
+  scale_color_manual(values=c("black", "maroon")) + facet_grid(Sex~Diet) +
+  labs(title="B6", y="Memory recall (%)", x="Age")+ 
+  theme_bw() + theme(legend.position = "none") + stat_compare_means(aes(group=Genotype), label="p.format", hide.ns=TRUE) 
+
+
+```
+
+##Supplemental figure 3 - related to Fig 2
+```{r supp fig3, message=FALSE, warning=FALSE}
+
+#ymaze
+ggplot(data_14_composite_pared, aes(YM_6moNtgChow, Ymaze.Prct.SponAlt.mean, color=Genotype, group=Diet, alpha=Diet))+
+  geom_point(aes(shape = Diet), size=2)+
+  # geom_smooth(method="lm")+
+  theme_bw() +  scale_color_manual(values=c("black", "maroon"))+
+  scale_alpha_discrete(range=c(0.8,0.4))+
+  geom_text_repel(aes(label=Line), size=3)+ facet_grid(Sex~Diet) +
+  geom_abline(intercept = 0, slope = 1)
+
+sel_order <- 
+  data_14_composite_pared %>% 
+  filter(Sex=="Female") %>%
+  filter(Genotype=="5XFAD")%>%
+  filter(Diet=="Chow") %>%
+  arrange(YM_residuals) %>% 
+  mutate(Line = factor(Line))
+
+data_14_composite_pared %>% 
+  mutate(Line = factor(Line, levels = sel_order$Line, ordered = TRUE)) %>% 
+  ggplot(aes(Line, YM_residuals))+
+  geom_line()+
+  geom_point(aes(color=Genotype)) + theme_bw() + 
+  theme(axis.text.x=element_text(angle=90, hjust=1.0, vjust = 0.25))+
+  facet_grid(Diet~Sex) + scale_color_manual(values=c("black", "maroon"))
+
+#ps4
+
+ggplot(data_14_composite_pared, aes(PS4_6moNtgChow, CFC.PS4.mean, color=Genotype, group=Diet, alpha=Diet))+
+  geom_point(aes(shape = Diet), size=2)+
+  # geom_smooth(method="lm")+
+  theme_bw() +  scale_color_manual(values=c("black", "maroon"))+
+  scale_alpha_discrete(range=c(0.8,0.4))+
+  geom_text_repel(aes(label=Line), size=3)+ facet_grid(Sex~Diet) +
+  geom_abline(intercept = 0, slope = 1)
+
+sel_order <- 
+  data_14_composite_pared %>% 
+  filter(Sex=="Female") %>%
+  filter(Genotype=="5XFAD")%>%
+  filter(Diet=="Chow") %>%
+  arrange(PS4_residuals) %>% 
+  mutate(Line = factor(Line))
+
+data_14_composite_pared %>% 
+  mutate(Line = factor(Line, levels = sel_order$Line, ordered = TRUE)) %>% 
+  ggplot(aes(Line, PS4_residuals))+
+  geom_line()+
+  geom_point(aes(color=Genotype)) + theme_bw() + 
+  theme(axis.text.x=element_text(angle=90, hjust=1.0, vjust = 0.25))+
+  facet_grid(Diet~Sex) + scale_color_manual(values=c("black", "maroon"))
+
+#cfm
+
+ggplot(data_14_composite_pared, aes(CFM_6moNtgChow, CFM.Total.mean, color=Genotype, group=Diet, alpha=Diet))+
+  geom_point(aes(shape = Diet), size=2)+
+  # geom_smooth(method="lm")+
+  theme_bw() +  scale_color_manual(values=c("black", "maroon"))+
+  scale_alpha_discrete(range=c(0.8,0.4))+
+  geom_text_repel(aes(label=Line), size=3)+ facet_grid(Sex~Diet) +
+  geom_abline(intercept = 0, slope = 1)
+
+sel_order <- 
+  data_14_composite_pared %>% 
+  filter(Sex=="Female") %>%
+  filter(Genotype=="5XFAD")%>%
+  filter(Diet=="Chow") %>%
+  arrange(CFM_residuals) %>% 
+  mutate(Line = factor(Line))
+
+data_14_composite_pared %>% 
+  mutate(Line = factor(Line, levels = sel_order$Line, ordered = TRUE)) %>% 
+  ggplot(aes(Line, CFM_residuals))+
+  geom_line()+
+  geom_point(aes(color=Genotype)) + theme_bw() + 
+  theme(axis.text.x=element_text(angle=90, hjust=1.0, vjust = 0.25))+
+  facet_grid(Diet~Sex) + scale_color_manual(values=c("black", "maroon"))
+
+#Supplemental figure 3B.
+
+#rearrange residuals/resilience scores from long to wide - have Ntg and 5XFAD on same-strain row
+df_dietdif <- data[,c(1:5, 145)]
+df_dietdif <- subset(df_dietdif, AgeBin=="Middle")
+df_dietdif <- reshape(data=df_dietdif, 
+                     timevar = "Diet", 
+                     idvar = c("Line.short", "Sex"), 
+                     v.names = "Composite_resid", 
+                     direction = "wide")
+
+#calculate difference between 5XFAD and Ntg residuals/resilience scores
+df_dietdif$Composite_resid_dietdiff <- df_dietdif$Composite_resid.HFD - df_dietdif$Composite_resid.Chow
+summary(lm(df_dietdif$Composite_resid_dietdiff ~ df_dietdif$Line.short))
+
+
+data_14_composite_pared_FAD <- data_14_composite_pared[which(data_14_composite_pared$Genotype=="5XFAD"),]
+data_14_composite_pared_FAD_dietdiff <- df_dietdif[which(df_dietdif$Genotype=="5XFAD"),]
+
+#scatterplot
+ggplot(data_14_composite_pared_FAD_dietdiff, aes(Composite_resid.Chow, Composite_resid.HFD))+
+  geom_point(color="maroon")+
+  theme_bw()+
+  geom_smooth(method="lm", se=FALSE)+
+  stat_cor() + facet_grid(~Sex)
+
+#plotted in order of strain
+sel_order <- 
+  data_14_composite_pared_FAD %>% 
+  filter(Diet=="Chow") %>%
+  filter(Sex=="Male") %>%
+  arrange(Composite_resid) %>% 
+  mutate(Line = factor(Line))
+
+data_14_composite_pared_FAD %>% 
+  mutate(Line = factor(Line, levels = sel_order$Line, ordered = TRUE)) %>% 
+  ggplot(aes(Line, Composite_resid))+
+  geom_line()+
+  geom_point(aes(shape=Diet, alpha=Diet), color="maroon") + theme_bw() + 
+  theme(axis.text.x=element_text(angle=90, hjust=1.0, vjust = 0.25))+
+  facet_grid(~Sex) + 
+  scale_shape_manual(values=c(16,17)) + scale_alpha_manual(values=c(1,0.3))
+
+```
+
+
+```{r supplemental figure 4}
+
+ggplot(subset(data, AgeBin=="Adult"), mapping = aes(x = Genotype, y = GTT.0min.mean, color=Genotype)) +
+  geom_boxplot(outlier.shape = NA)+
+  geom_jitter(alpha=0.3, width=0.02)+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + theme(plot.title=element_text(hjust=0.5), legend.position = "none") + 
+  labs(x="Genotype", y="Blood glucose (mg/dL)", title="Fasting glucose - 6 mo") + facet_grid(Diet~Sex)+
+  coord_cartesian(ylim=c(70,200)) + stat_compare_means(method="t.test", label="p.format", hide.ns=TRUE)
+
+ggplot(subset(data, AgeBin=="Middle"), mapping = aes(x = Genotype, y = GTT.0min.mean, color=Genotype)) +
+  geom_boxplot(outlier.shape = NA)+
+  geom_jitter(alpha=0.3, width=0.02)+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + theme(plot.title=element_text(hjust=0.5), legend.position = "none") + 
+  labs(x="Genotype", y="Blood glucose (mg/dL)", title="Fasting glucose - 14 mo") + facet_grid(Diet~Sex)+
+  coord_cartesian(ylim=c(70,200)) + stat_compare_means(method="t.test", label="p.format", hide.ns=TRUE)
+
+ggplot(subset(data, AgeBin=="Adult"), mapping = aes(x = Genotype, y = GTT.AUC.baseline.normalized.mean, color=Genotype)) +
+  geom_boxplot(outlier.shape = NA)+
+  geom_jitter(alpha=0.3, width=0.02)+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + theme(plot.title=element_text(hjust=0.5), legend.position = "none") + 
+  labs(x="Genotype", y="AUC", title="Glucose tolerance AUC - 6 mo") + facet_grid(Diet~Sex)+
+  coord_cartesian(ylim=c(0,25000)) + stat_compare_means(method="t.test", label="p.format", hide.ns=TRUE)
+
+ggplot(subset(data, AgeBin=="Middle"), mapping = aes(x = Genotype, y = GTT.AUC.baseline.normalized.mean, color=Genotype)) +
+  geom_boxplot(outlier.shape = NA)+
+  geom_jitter(alpha=0.3, width=0.02)+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + theme(plot.title=element_text(hjust=0.5), legend.position = "none") + 
+  labs(x="Genotype", y="AUC", title="Glucose tolerance AUC - 14 mo") + facet_grid(Diet~Sex)+
+  coord_cartesian(ylim=c(0,25000)) + stat_compare_means(method="t.test", label="p.format", hide.ns=TRUE)
+
+gtt_long <- pivot_longer(data = data,
+                         cols = c("GTT.0min.mean", "GTT.15min.mean", "GTT.30min.mean", "GTT.60min.mean", "GTT.90min.mean", "GTT.120min.mean"),
+                         names_to = "GTT_TP",
+                         values_to = "GTT_value")
+gtt_long$GTT_TP <- factor(gtt_long$GTT_TP, levels=c("GTT.0min.mean", "GTT.15min.mean", "GTT.30min.mean", "GTT.60min.mean", "GTT.90min.mean", "GTT.120min.mean"))
+
+ggplot(subset(gtt_long, AgeBin=="Adult"), aes(GTT_TP, GTT_value, group=Genotype, color=Genotype))+
+  stat_summary(geom="line", fun="mean",aes(linetype=Diet))+
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1, position=position_dodge(width = 0.05))+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + geom_jitter(alpha=0.1, width=0.02) + facet_grid(Diet~Sex) + labs(title="GTT - 6mo", y="Blood glucose (mg/dL)", x="")
+
+ggplot(subset(gtt_long, AgeBin=="Middle"), aes(GTT_TP, GTT_value, group=Genotype, color=Genotype))+
+  stat_summary(geom="line", fun="mean",aes(linetype=Diet))+
+  geom_errorbar(stat="summary", fun.data="mean_se", width=0, linewidth=1, position=position_dodge(width = 0.05))+
+  scale_color_manual(values=c("black", "maroon"))+ 
+  theme_bw() + geom_jitter(alpha=0.1, width=0.02) + facet_grid(Diet~Sex) + labs(title="GTT - 14mo", y="Blood glucose (mg/dL)", x="")
+
+```
+
+## Supplemental figure 5 - early life sleep is predictive of later life cognitive function in AD-BXD females fed a chow diet
+
+```{r Supplemental figure 5}
+#z-scale cognitive data columns, and put into new "_norm" column
+data$Ymaze.Prct.SponAlt.mean_norm <- scale(data$Ymaze.Prct.SponAlt.mean)
+data$CFC.PS4.mean_norm<- scale(data$CFC.PS4.mean)
+data$CFM.Total.mean_norm <- scale(data$CFM.Total.mean)
+data$Cog_Composite <- data$Ymaze.Prct.SponAlt.mean_norm + 
+  data$CFC.PS4.mean_norm + data$CFM.Total.mean_norm
+
+wide <- data %>%
+  pivot_wider(
+    id_cols   = c(Line.short, Genotype, Diet, Sex),      # rows are defined by these
+    names_from = AgeBin,        # columns will be created from this
+    values_from = c(124,155),
+    names_sep = "_" 
+  )
+
+wide_scaled <- scale(wide[,c(5:10)])
+wide_scaled <- cbind(wide[,1:4],wide_scaled)
+
+#backward stepwise regression
+
+wide_scaled$Diet_f <- as.numeric(as.factor(wide_scaled$Diet))
+wide_scaled$Sex_f <- as.numeric(as.factor(wide_scaled$Sex))
+wide_scaled$Genotype_f <- as.numeric(as.factor(wide_scaled$Genotype))
+
+wide_scaled <- wide_scaled %>%
+  mutate(Line.veryshort = str_remove(Line.short, "B6xBXD"))
+
+ggplot(subset(wide_scaled, Genotype=="5XFAD"), aes(sleep_24hrtotal.mean_Young, Cog_Composite_Middle, color=as.factor(Genotype), label=Line.veryshort))+
+  geom_point() +
+  geom_smooth(method="lm")+
+  facet_grid(Diet~Sex)+
+  scale_color_manual(values=c("maroon", "black"))+
+  stat_cor() + theme_bw() + geom_text_repel()
+
+
+```
+
+# variance components model - stats
+
+```{r Fig ? variance component mofeling and strain trait variance}
+
+## Variance-component models for AD-BXD data (per-sex and sex-combined)
+
+## ---- 1. Load data ---------------------------------------------------------
+## "Data" sheet of stable1_calo_bx_N_and_heritability.xlsx (one row per animal x age)
+dat <- data.ind %>%
+  dplyr::rename(Strain = Line.short) %>%
+  dplyr::filter(AgeGrp %in% c(6, 14)) %>%
+  dplyr::mutate(
+    Strain = factor(Strain),
+    g  = ifelse(Genotype == "5XFAD", 0.5, -0.5),
+    dt = ifelse(Diet == "HFD",       0.5, -0.5),
+    s  = ifelse(Sex == "Male",       0.5, -0.5)
+  )
+
+traits <- c(Weight = "Body weight", Ymaze.Prct.SponAlt = "Y-maze",
+            CFC.PS4 = "CFA", CFM.Total = "CFM")
+
+ctrl <- lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5),
+                    check.conv.singular = "ignore")
+
+## ---- 2. Model formulas ----------------------------------------------------
+## Independent random effects per strain (no correlations between components).
+## Random slopes on +/-0.5-coded variables = strain-specific effects.
+
+# Per-sex model: strain, strain x genotype, strain x diet, strain x genotype x diet
+f_persex <- z ~ g * dt +
+  (1 | Strain) + (0 + g | Strain) + (0 + dt | Strain) + (0 + g:dt | Strain)
+
+# Sex-combined model: adds sex main effect/interactions (fixed) and
+# strain x sex, strain x genotype x sex, strain x diet x sex (random)
+f_pooled <- z ~ s * g * dt +
+  (1 | Strain) + (0 + s | Strain) + (0 + g | Strain) + (0 + dt | Strain) +
+  (0 + g:s | Strain) + (0 + dt:s | Strain) + (0 + g:dt | Strain)
+
+## ---- 3. Helper: variance components as % of total --------------------------
+## IMPORTANT: a random slope on a +/-0.5-coded predictor x contributes
+## sigma^2 * mean(x^2) to the variance of the outcome (0.25 for one predictor,
+## 0.0625 for a product of two). Raw slope variances must be rescaled before
+## they are compared with the strain intercept variance or the residual.
+## "Percent" here = share of variance remaining after removing fixed effects.
+vc_pct <- function(fit, data) {
+  v <- as.data.frame(VarCorr(fit))
+  v$label <- ifelse(is.na(v$var1), "residual",
+              ifelse(v$var1 == "(Intercept)", "strain", v$var1))
+  w <- sapply(v$label, function(l) {
+    if (l %in% c("strain", "residual")) return(1)
+    mean(eval(parse(text = gsub(":", "*", l)), data)^2)   # ":" is "*" for numeric columns
+  })
+  v$vcov_scaled <- v$vcov * w
+  v$pct <- 100 * v$vcov_scaled / sum(v$vcov_scaled)
+  v$sd_effect <- ifelse(v$label %in% c("strain", "residual"), NA, sqrt(v$vcov))  # SD of strain-specific effect (trait SD units)
+  v[, c("label", "vcov", "vcov_scaled", "pct", "sd_effect")]
+}
+
+## ---- 4. LRT for one random-effect term (boundary-corrected) ----------------
+## Variance components are tested on the boundary (variance >= 0), so the
+## chi-square p-value is halved. For publication, prefer a parametric bootstrap
+## (pbkrtest::PBmodcomp) or confint(fit, method = "boot").
+lrt_term <- function(full_formula, reduced_formula, data) {
+  m1 <- lmer(full_formula,    data = data, REML = FALSE, control = ctrl)
+  m0 <- lmer(reduced_formula, data = data, REML = FALSE, control = ctrl)
+  lr <- max(2 * (as.numeric(logLik(m1)) - as.numeric(logLik(m0))), 0)
+  0.5 * pchisq(lr, df = 1, lower.tail = FALSE)
+}
+
+## ---- 5. Per-sex models -----------------------------------------------------
+per_sex <- list()
+for (age in c(6, 14)) for (sex in c("Female", "Male")) for (tr in names(traits)) {
+  df <- dat %>% filter(AgeGrp == age, Sex == sex, !is.na(.data[[tr]])) %>%
+    mutate(z = as.numeric(scale(.data[[tr]])))          # z-score within sex x age
+  fit <- lmer(f_persex, data = df, REML = FALSE, control = ctrl)
+
+  p_sg <- lrt_term(f_persex,
+                   z ~ g*dt + (1|Strain) + (0+dt|Strain) + (0+g:dt|Strain), df)
+  p_sd <- lrt_term(f_persex,
+                   z ~ g*dt + (1|Strain) + (0+g|Strain)  + (0+g:dt|Strain), df)
+
+  out <- vc_pct(fit, df)
+  out$age <- age; out$sex <- sex; out$trait <- traits[[tr]]
+  out$p_strain_x_genotype <- p_sg; out$p_strain_x_diet <- p_sd
+  out$fixed_genotype <- fixef(fit)["g"]; out$fixed_diet <- fixef(fit)["dt"]
+  per_sex[[length(per_sex) + 1]] <- out
+}
+per_sex <- bind_rows(per_sex)
+write.csv(per_sex, file.path(tables_dir, "variance_components_per_sex_R.csv"), row.names = FALSE)
+
+## ---- 6. Sex-combined models ------------------------------------------------
+pooled <- list(); pooled_fixed <- list()
+for (age in c(6, 14)) for (tr in names(traits)) {
+  df <- dat %>% filter(AgeGrp == age, !is.na(.data[[tr]])) %>%
+    mutate(z = as.numeric(scale(.data[[tr]])))          # z-score within age (sexes pooled)
+  fit <- lmer(f_pooled, data = df, REML = FALSE, control = ctrl)
+
+  out <- vc_pct(fit, df); out$age <- age; out$trait <- traits[[tr]]
+  # Do strain effects differ by sex?
+  out$p_strain_x_sex <- lrt_term(f_pooled,
+    z ~ s*g*dt + (1|Strain) + (0+g|Strain) + (0+dt|Strain) + (0+g:s|Strain) +
+      (0+dt:s|Strain) + (0+g:dt|Strain), df)
+  out$p_strain_x_genotype_x_sex <- lrt_term(f_pooled,
+    z ~ s*g*dt + (1|Strain) + (0+s|Strain) + (0+g|Strain) + (0+dt|Strain) +
+      (0+dt:s|Strain) + (0+g:dt|Strain), df)
+  out$p_strain_x_diet_x_sex <- lrt_term(f_pooled,
+    z ~ s*g*dt + (1|Strain) + (0+s|Strain) + (0+g|Strain) + (0+dt|Strain) +
+      (0+g:s|Strain) + (0+g:dt|Strain), df)
+  pooled[[length(pooled) + 1]] <- out
+
+  # Fixed effects (Wald z; lme4 gives no p-values by default)
+  co <- as.data.frame(coef(summary(fit)))
+  co$term <- rownames(co); co$p_wald <- 2 * pnorm(-abs(co[["t value"]]))
+  co$age <- age; co$trait <- traits[[tr]]
+  pooled_fixed[[length(pooled_fixed) + 1]] <- co
+}
+write.csv(bind_rows(pooled), file.path(tables_dir, "variance_components_sex_pooled_R.csv"), row.names = FALSE)
+write.csv(bind_rows(pooled_fixed), file.path(tables_dir, "fixed_effects_sex_pooled_R.csv"), row.names = FALSE)
+
+## ---- 7. Suggested extensions -------------------------------------------------
+## * Add (1 | Cohort) or (1 | Pen) if those columns are in your data (strain is
+##   partly confounded with cohort/time; diet was randomised by pen).
+## * Confidence intervals: confint(fit, method = "boot", nsim = 1000)
+##   (profile CIs are slow for this many components).
+## * For body weight across all ages, add (1 | ID) for repeated measures.
+
+```
+
+# variance components model 
+
+
+```{r Fig ? plots variance component mofeling and strain trait variance?}
+## Main figure: variance components by trait/sex/age + sex-interaction forest plot
+## Input: the three CSVs written by variance_components.R (run that first):
+##   variance_components_per_sex_R.csv, variance_components_sex_pooled_R.csv,
+##   fixed_effects_sex_pooled_R.csv
+## Output: Fig_variance_components_main_R.pdf (vector; text stays editable)
+## Tested with R 4.3.3, ggplot2 3.4.4, patchwork 1.2.0.
+
+suppressPackageStartupMessages({library(dplyr); library(tidyr); library(ggplot2); library(patchwork)})
+if (!exists("data_dir")) data_dir <- "."
+## Font for all text. Use "Arial" or "Helvetica" if installed; "sans" is the default fallback.
+if (!exists("FONT")) FONT <- "Arial"
+
+## ---- palette (sampled from the existing figures) ---------------------------
+PURPLE <- "#5B4B9E"; RASP <- "#B02F62"; ORANGE <- "#E8A33D"; GREEN <- "#6FAF7A"; GREY <- "#DCDCDC"; INK <- "#1A1A1A"
+tint <- function(col, f) { r <- col2rgb(col)/255; rgb(r[1]+(1-r[1])*f, r[2]+(1-r[2])*f, r[3]+(1-r[3])*f) }
+traits <- c("Body weight", "Y-maze", "CFA", "CFM")
+
+ps <- read.csv(file.path(data_dir, "variance_components_per_sex_R.csv"))
+pp <- read.csv(file.path(data_dir, "variance_components_sex_pooled_R.csv"))
+fe <- read.csv(file.path(data_dir, "fixed_effects_sex_pooled_R.csv"), check.names = FALSE)
+names(fe) <- make.names(names(fe))   # "Std. Error" -> "Std..Error"
+
+## ---- Panel A: per-sex variance components (% of variance after fixed effects)
+comp_levels <- c("Strain", "Strain \u00d7 genotype", "Strain \u00d7 diet", "Strain \u00d7 genotype \u00d7 diet", "Residual")
+comp_cols   <- c(PURPLE, RASP, ORANGE, GREEN, GREY)
+A <- ps %>%
+  mutate(component = recode(label, strain = "Strain", g = "Strain \u00d7 genotype", dt = "Strain \u00d7 diet",
+                            `g:dt` = "Strain \u00d7 genotype \u00d7 diet", residual = "Residual"),
+         component = factor(component, levels = rev(comp_levels)),
+         trait = factor(trait, levels = traits)) %>%
+  group_by(age, sex, trait) %>%
+  mutate(p_g = first(p_strain_x_genotype), p_d = first(p_strain_x_diet)) %>% ungroup()
+
+# x positions: two bars (F, M) per trait with a gap between traits
+pos <- expand.grid(sex = c("Female", "Male"), trait = traits, stringsAsFactors = FALSE) %>%
+  mutate(ti = match(trait, traits), si = match(sex, c("Female", "Male")),
+         x = (ti - 1) * 2.6 + si)
+A <- left_join(A, pos, by = c("sex", "trait"))
+dots <- A %>% distinct(age, x, p_g, p_d, trait, sex)
+tlab <- pos %>% group_by(trait) %>% summarise(x = mean(x), .groups = "drop")
+
+pA <- ggplot(A, aes(x, pct, fill = component)) +
+  geom_col(width = .78, colour = "white", linewidth = .25) +
+  geom_point(data = filter(dots, p_g < .05), aes(x, -11), inherit.aes = FALSE, colour = RASP, size = 1.4) +
+  geom_point(data = filter(dots, p_d < .05), aes(x, -16), inherit.aes = FALSE, colour = ORANGE, size = 1.4) +
+  geom_text(data = tlab, aes(x, -24, label = trait), inherit.aes = FALSE, fontface = "bold", size = 2.7) +
+  facet_wrap(~ age, labeller = as_labeller(function(a) paste(a, "months"))) +
+  scale_fill_manual(values = setNames(comp_cols, comp_levels), breaks = comp_levels, name = NULL) +
+  scale_x_continuous(breaks = pos$x, labels = substr(pos$sex, 1, 1), expand = expansion(add = .6)) +
+  scale_y_continuous(expand = expansion(0)) +
+  coord_cartesian(ylim = c(0, 100), clip = "off") +
+  labs(x = NULL, y = "% of variance after fixed effects\n(within sex)") +
+  theme_classic(base_size = 8, base_family = FONT) +
+  theme(strip.background = element_blank(), strip.text = element_text(size = 9),
+        plot.margin = margin(4, 4, 34, 4), legend.position = "top", legend.key.size = unit(.3, "cm"),
+        axis.ticks.x = element_blank())
+
+## ---- Panel B: forest plot of sex interactions (fixed effects, sex-combined model)
+B <- fe %>%
+  filter(term %in% c("s:g", "s:dt")) %>%
+  mutate(effect = recode(term, `s:g` = "Sex \u00d7 genotype", `s:dt` = "Sex \u00d7 diet"),
+         lo = Estimate - 1.96 * Std..Error, hi = Estimate + 1.96 * Std..Error,
+         trait = factor(trait, levels = rev(traits)),
+         effect = factor(effect, levels = c("Sex \u00d7 genotype", "Sex \u00d7 diet")),
+         col = ifelse(term == "s:g", RASP, ORANGE),
+         fill = ifelse(age == 14, col, "white"), age = factor(age, levels = c(14, 6)))
+pB <- ggplot(B, aes(Estimate, trait, group = age)) +
+  geom_vline(xintercept = 0, linetype = "dashed", linewidth = .3) +
+  geom_linerange(aes(xmin = lo, xmax = hi, colour = col), position = position_dodge(.5), linewidth = .4) +
+  geom_point(aes(colour = col, fill = fill), shape = 21, size = 2, stroke = .5, position = position_dodge(.5)) +
+  geom_text(data = filter(B, p_wald < .05), aes(x = hi + .04, label = "*"), position = position_dodge(.5),
+            size = 3.2, vjust = .75, hjust = 0) +
+  scale_colour_identity() + scale_fill_identity() +
+  facet_grid(effect ~ ., switch = "y") +
+  labs(x = "Interaction effect (SD units; 95% CI)", y = NULL,
+       subtitle = "Positive = genotype/diet effect larger (less negative) in males\nfilled = 14 mo, open = 6 mo") +
+  theme_classic(base_size = 8, base_family = FONT) +
+  theme(strip.placement = "outside", strip.background = element_blank(),
+        strip.text.y.left = element_text(angle = 90, face = "bold"), plot.subtitle = element_text(size = 6, colour = "grey30"))
+
+## ---- Panel C: sex-specific strain variance (sex-combined model)
+Cdat <- pp %>%
+  filter(label %in% c("s", "g:s", "dt:s")) %>%
+  mutate(component = recode(label, s = "Strain \u00d7 sex", `g:s` = "Strain \u00d7 genotype \u00d7 sex", `dt:s` = "Strain \u00d7 diet \u00d7 sex"),
+         p = case_when(label == "s" ~ p_strain_x_sex, label == "g:s" ~ p_strain_x_genotype_x_sex, TRUE ~ p_strain_x_diet_x_sex),
+         trait = factor(trait, levels = traits), age = factor(age, levels = c(6, 14)),
+         component = factor(component, levels = c("Strain \u00d7 sex", "Strain \u00d7 genotype \u00d7 sex", "Strain \u00d7 diet \u00d7 sex")))
+cnames <- c("Strain \u00d7 sex", "Strain \u00d7 genotype \u00d7 sex", "Strain \u00d7 diet \u00d7 sex")
+ccols <- setNames(c(tint(PURPLE, .35), tint(RASP, .35), tint(ORANGE, .35)), cnames)
+cedge <- setNames(c(PURPLE, RASP, ORANGE), cnames)
+pC <- ggplot(Cdat, aes(pct, age, fill = component, colour = component, alpha = age)) +
+  geom_col(position = position_dodge(.85), width = .8, linewidth = .3) +
+  geom_text(data = filter(Cdat, p < .05), aes(label = "*"), position = position_dodge(.85), hjust = -.3, vjust = .75,
+            colour = INK, alpha = 1, size = 3.2) +
+  facet_grid(trait ~ ., scales = "free_y", switch = "y",
+             labeller = as_labeller(c(`Body weight` = "Weight", `Y-maze` = "Y-maze", CFA = "CFA", CFM = "CFM"))) +
+  scale_fill_manual(values = ccols, name = NULL) + scale_colour_manual(values = cedge, name = NULL) +
+  scale_alpha_manual(values = c(`14` = 1, `6` = .45), name = "Age (mo)") +
+  scale_y_discrete(labels = function(x) paste(x, "mo")) +
+  guides(alpha = guide_legend(override.aes = list(fill = "grey40", colour = "grey40")),
+         fill = guide_legend(nrow = 3), colour = "none") +
+  labs(x = "% of variance after fixed effects\n(sex-combined model)", y = NULL) +
+  theme_classic(base_size = 8, base_family = FONT) +
+  theme(strip.placement = "outside", strip.background = element_blank(),
+        strip.text.y.left = element_text(angle = 90, face = "bold", size = 6.5),
+        legend.key.size = unit(.3, "cm"), legend.position = "top", legend.box = "vertical", legend.spacing.y = unit(0, "cm"))
+
+fig <- pA / (pB | pC) + plot_layout(heights = c(1.05, 1)) + plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(face = "bold", size = 12))
+ggsave(file.path(data_dir, "Fig_variance_components_main_R.pdf"), fig, width = 7.4, height = 7.6, device = cairo_pdf)
+cat("wrote Fig_variance_components_main_R.pdf\n")
+
+
+```
+
+
+# figure 6, rna-trait corrs
+
+```{r fig 6}
+library(tidyverse)
+library(BPCells)
+library(ggrepel)
+library(patchwork)
+library(ggtext)
+
+#a. identify strains we have in gene expression data (subset of larger number of strains in phenotype data)
+animal_metadata = readr::read_csv("../shared objs and code/mouse_meta.csv")
+animal_metadata$ID = as.character(animal_metadata$ID)
+animal_metadata = animal_metadata %>%
+  dplyr::select("ID", "Sex", "Line.short", "Genotype", "Age (months)") %>%
+  dplyr::rename("age" = "Age (months)", "strain" = "Line.short",
+                "sex" = "Sex", "genotype" = "Genotype", "animal_id" = "ID")
+strains_present = unique(animal_metadata$strain)
+
+#b. load full phenotype dataset (contains all behavioral variables including calorimetry)
+full_pheno_dset = read_csv("../shared objs and code/calo_bx_data_clean_20260501.csv")
+full_pheno_dset = full_pheno_dset %>% filter(Diet == "Chow")
+full_pheno_dset$strain = full_pheno_dset$Line.short
+full_pheno_dset <- full_pheno_dset %>%
+  mutate(sleep_24hrtotal = sleep_24hrtotal / 3600)   # seconds -> hours
+
+neuronal_assignments <- readRDS("../shared objs and code/neuronal_number_ids_cluster_assignments.rds")
+non_neuronal_assignments =  readRDS("../shared objs and code/non_neuronal_assignments.rds")
+# Combine all assignments into a single dataframe
+assignments_df <- data.frame(
+  cluster = c(neuronal_assignments, non_neuronal_assignments),
+  cell_id = c(names(neuronal_assignments), names(non_neuronal_assignments))
+)
+
+# Load the conversion file for internal cluster IDs to official names
+df_internal_and_official_name <- read_csv("../shared objs and code/internal_to_official_name_conversions_neuronal.csv")
+
+# Convert numeric neuronal cluster IDs to their official names
+assignments_df <- assignments_df %>%
+  mutate(cluster = case_when(
+    cluster %in% df_internal_and_official_name$numeric_id ~ df_internal_and_official_name$official_name[match(cluster, df_internal_and_official_name$numeric_id)],
+    .default = cluster
+  ))
+
+
+assignments_df$animal_id = sub(".*_([0-9]+)-.*", "\\1", assignments_df$cell_id)
+assignments_df$animal_cluster = paste(assignments_df$animal_id, assignments_df$cluster, sep = "_")
+#remove animal/clusters with less than 30 cells
+assignments_df = assignments_df %>% group_by(animal_cluster) %>% add_tally(name = "cell_count")
+assignments_df = assignments_df %>% filter(cell_count >= 30)
+#add strain and sex
+assignments_df$strain = animal_metadata$strain[match(assignments_df$animal_id, animal_metadata$animal_id)]
+assignments_df$sex = animal_metadata$sex[match(assignments_df$animal_id, animal_metadata$animal_id)]
+assignments_df$age = animal_metadata$age[match(assignments_df$animal_id, animal_metadata$animal_id)]
+assignments_df$genotype = animal_metadata$genotype[match(assignments_df$animal_id, animal_metadata$animal_id)]
+
+# Keep the full assignments_df ungrouped for downstream subsetting
+assignments_df = assignments_df %>% ungroup()
+
+#check - stop if > 1 per sex/strain/genotype/age (should max be 1)
+stopifnot(all(
+  (assignments_df %>%
+     distinct(animal_id, sex, strain, genotype, age) %>%
+     count(sex, strain, genotype, age) %>%
+     pull(n)) == 1
+))
+```
+
+
+```{r}
+#subset to neuropeptides and receptors
+neuropeptide_and_receptors_df = read_csv("../shared objs and code/Neuropeptide_and_receptors.csv")
+peptides = neuropeptide_and_receptors_df$Neuropeptide %>% unique()
+receptors = neuropeptide_and_receptors_df$`Neuropeptide Receptor` %>% str_split(",") %>% unlist() %>% unique()
+peptides_and_receptors = c(peptides, receptors) %>% unique()
+
+#get gene and cluster set to do pseudobulk on
+gene_set = peptides_and_receptors %>% unique
+cluster_set = assignments_df$cluster %>% unique
+```
+
+Chunk 2: a) Screen clusters to determine if there's at least 8 strains with both Ntg and 5XFAD animals (do this per sex). b) Get pseudobulk log1p normalized expression values for the cluster/gene set, and associated metadata.
+```{r}
+
+#a) Screen clusters to determine if there's at least 8 strains with both Ntg and 5XFAD animals.
+screen_clusters_for_age <- function(age_val,
+                                    assignments_df,
+                                    cluster_set,
+                                    min_strains_per_cluster_sex = 8) {
+
+  #ad = shorthand for assignments_df
+  ad <- assignments_df %>%
+    filter(age == age_val, cluster %in% cluster_set)
+
+  ad_count <- ad %>%
+    group_by(strain, sex, cluster) %>%
+    summarize(n_animals = n_distinct(animal_id), .groups = "drop")
+
+  # keep only strains where both 5xFAD and Ntg pass the 30-cell filter
+  clusters_per_sex <- ad_count %>%
+    filter(n_animals == 2) %>%
+    group_by(cluster, sex) %>%
+    summarize(n_strains = n_distinct(strain), .groups = "drop") %>%
+    filter(n_strains >= min_strains_per_cluster_sex)
+  
+  clusters_per_sex = clusters_per_sex %>% mutate(cluster_sex = paste(cluster, sex, sep = "_"))
+  ad = ad %>% mutate(cluster_sex = paste(cluster, sex, sep = "_"))
+  
+  #filter ad (assignments_df) to clusters (per sex) that satisfied the number of animals/cell count per animal threshold
+  ad = ad %>% filter(cluster_sex %in% clusters_per_sex$cluster_sex)
+  
+  list(
+    ad               = ad,
+    clusters_per_sex = clusters_per_sex
+  )
+}
+
+#b) Get pseudobulk log1p normalized expression values for the cluster/gene set, and associated metadata.
+build_pseudobulk_for_age <- function(age_val, screen_result, animal_metadata, gene_set) {
+
+  ad               <- screen_result$ad
+  clusters_per_sex <- screen_result$clusters_per_sex
+
+  # load, normalize, subset genes, pseudobulk
+  ge <- open_matrix_dir("../shared objs and code/post_qc_decontx_counts/")[, ad$cell_id]
+  ge <- log1p(multiply_cols(ge, 1 / Matrix::colSums(ge)) * 1e6)
+  ge <- ge[rownames(ge) %in% gene_set, ]
+
+  pb <- pseudobulk_matrix(ge, cell_groups = ad$animal_cluster, method = "mean", threads = 10L)
+
+  meta <- data.frame(
+    animal_cluster = colnames(pb),
+    animal_id      = sub("_.*", "", colnames(pb)),
+    cluster        = sub("^[0-9]+_", "", colnames(pb))
+  ) %>%
+    left_join(animal_metadata %>% dplyr::select(animal_id, strain, sex, genotype, age),
+              by = "animal_id")
+
+  message(sprintf("Age %d: %d samples, %d cluster/sex combos",
+                  age_val, nrow(meta), nrow(clusters_per_sex)))
+
+  list(clusters_per_sex = clusters_per_sex, pseudobulk_metadata = meta, pseudobulk_log_filtered = pb)
+}
+
+# Usage — screen first, then build
+screen_6  <- screen_clusters_for_age(6,  assignments_df, cluster_set)
+screen_14 <- screen_clusters_for_age(14, assignments_df, cluster_set)
+
+pb_6  <- build_pseudobulk_for_age(6,  screen_6,  animal_metadata, gene_set)
+pb_14 <- build_pseudobulk_for_age(14, screen_14, animal_metadata, gene_set)
+```
+
+
+Filter
+```{r}
+identify_eligible_genes <- function(clusters_per_sex,
+                                    pseudobulk_metadata,
+                                    pseudobulk_log_filtered,
+                                    detect_threshold = 2,
+                                    min_animals_detected = 5) {
+
+  gene_eligibility_list = list()
+
+  for (sex_val in c("Male", "Female")) {
+    clusters_this_sex = clusters_per_sex %>%
+      filter(sex == sex_val) %>%
+      pull(cluster)
+
+    for (clust in clusters_this_sex) {
+      samples_ntg = pseudobulk_metadata %>%
+        filter(cluster == clust, sex == sex_val, genotype == "Ntg") %>%
+        pull(animal_cluster)
+      samples_5xfad = pseudobulk_metadata %>%
+        filter(cluster == clust, sex == sex_val, genotype == "5XFAD") %>%
+        pull(animal_cluster)
+
+      expr_ntg = pseudobulk_log_filtered[, samples_ntg, drop = FALSE]
+      expr_5xfad = pseudobulk_log_filtered[, samples_5xfad, drop = FALSE]
+
+      n_animals_expr_ntg = Matrix::rowSums(expr_ntg >= detect_threshold)
+      n_animals_expr_5xfad = Matrix::rowSums(expr_5xfad >= detect_threshold)
+
+      eligible_genes = rownames(pseudobulk_log_filtered)[
+        (n_animals_expr_ntg >= min_animals_detected |
+         n_animals_expr_5xfad >= min_animals_detected)
+      ]
+
+      if (length(eligible_genes) > 0) {
+        gene_eligibility_list[[paste(clust, sex_val, sep = "_")]] = data.frame(
+          gene = eligible_genes,
+          cluster = clust,
+          sex = sex_val
+        )
+      }
+    }
+  }
+  bind_rows(gene_eligibility_list)
+}
+
+eligible_genes_6 = identify_eligible_genes(pb_6$clusters_per_sex,
+                                           pb_6$pseudobulk_metadata,
+                                           pb_6$pseudobulk_log_filtered,
+                                          detect_threshold = 2,
+                                          min_animals_detected =5)
+eligible_genes_14 = identify_eligible_genes(pb_14$clusters_per_sex,
+                                            pb_14$pseudobulk_metadata,
+                                            pb_14$pseudobulk_log_filtered,
+                                          detect_threshold = 2,
+                                          min_animals_detected =5)
+
+```
+
+
+Get the difference in expression between 5xfad and Ntg animals for a given comparison. Comparison here is specific to a given gene, cluster, age, and sex; we get the difference in log normalized expression across strains for this group.
+```{r}
+#eligible_genes_df contains all the genes/clusters/sex groups to perform correlation analysis with
+compute_expr_changes <- function(eligible_genes_df,
+                                  pseudobulk_metadata,
+                                  pseudobulk_log_filtered) {
+  expr_changes_list = list()
+
+  for (i in seq_len(nrow(eligible_genes_df))) {
+    gene = eligible_genes_df$gene[i]
+    clust = eligible_genes_df$cluster[i]
+    sex_val = eligible_genes_df$sex[i]
+
+    strains_available = pseudobulk_metadata %>%
+      filter(cluster == clust, sex == sex_val) %>%
+      pull(strain) %>% unique()
+
+    for (strain_val in strains_available) {
+      samples_ntg = pseudobulk_metadata %>%
+        filter(cluster == clust, sex == sex_val,
+               genotype == "Ntg", strain == strain_val) %>%
+        pull(animal_cluster)
+      samples_5xfad = pseudobulk_metadata %>%
+        filter(cluster == clust, sex == sex_val,
+               genotype == "5XFAD", strain == strain_val) %>%
+        pull(animal_cluster)
+
+      if (length(samples_ntg) == 1 & length(samples_5xfad) == 1) {#only 1 max per strain/sex/sample/age/genotype
+        expr_ntg = pseudobulk_log_filtered[gene, samples_ntg, drop = FALSE]
+        expr_5xfad = pseudobulk_log_filtered[gene, samples_5xfad, drop = FALSE]
+        log_expr_change = expr_5xfad - expr_ntg
+
+        expr_changes_list[[length(expr_changes_list) + 1]] = data.frame(
+          gene = gene,
+          cluster = clust,
+          sex = sex_val,
+          strain = strain_val,
+          log_expr_change = log_expr_change %>% as.vector()
+        )
+      }
+    }
+  }
+  bind_rows(expr_changes_list)
+}
+
+expr_changes_6mo = compute_expr_changes(eligible_genes_6,
+                                        pb_6$pseudobulk_metadata,
+                                        pb_6$pseudobulk_log_filtered)
+expr_changes_14mo = compute_expr_changes(eligible_genes_14,
+                                         pb_14$pseudobulk_metadata,
+                                         pb_14$pseudobulk_log_filtered)
+
+print(paste("6mo expr-change rows:", nrow(expr_changes_6mo)))
+print(paste("14mo expr-change rows:", nrow(expr_changes_14mo)))
+```
+
+
+Get the difference in all phenotypes between 5xfad and Ntg animals for a given comparison, defined as in the above chunk. 
+```{r}
+compute_all_pheno_changes <- function(full_pheno_dset, phenotype_vars, age_val, strains_present) {
+
+  pheno_age <- full_pheno_dset %>%
+    filter(AgeGrp == age_val, strain %in% strains_present)
+
+  agg <- pheno_age %>%
+    group_by(strain, Sex, Genotype) %>%
+    summarize(across(all_of(phenotype_vars), ~mean(.x, na.rm = TRUE)),
+              .groups = "drop")
+
+  changes <- agg %>%
+    pivot_longer(cols = all_of(phenotype_vars), names_to = "variable", values_to = "value") %>%
+    pivot_wider(names_from = Genotype, values_from = value) %>%
+    mutate(change = `5XFAD` - Ntg) %>%
+    dplyr::select(strain, sex = Sex, variable, change) %>%
+    pivot_wider(names_from = variable, values_from = change)
+
+  # percent change only for Weight
+  if ("Weight" %in% names(changes)) {
+    # need original Ntg mean to compute pct
+    ntg_weight <- agg %>%
+      filter(Genotype == "Ntg") %>%
+      dplyr::select(strain, sex = Sex, ntg_weight = Weight)
+
+    changes <- changes %>%
+      left_join(ntg_weight, by = c("strain", "sex")) %>%
+      mutate(Weight_pct = (Weight / ntg_weight) * 100) %>%
+      dplyr::select(-ntg_weight)
+  }
+
+  changes
+}
+
+phenotype_vars <- c("CFC.PS4", "Sensorimotor_composite", "Lean.prct","Fat.prct", "Weight","sleep_24hrtotal")
+
+pheno_changes_14 <- compute_all_pheno_changes(full_pheno_dset, phenotype_vars, 14, strains_present)
+```
+
+Perform correlation between transcriptome change and phenotype change
+```{r}
+min_strains_for_cor <- 8
+# Bundle each comparison set: eligible genes define what gets tested,
+# paired with their expression changes and age info
+comparison_sets <- list(
+  list(eligible_genes = eligible_genes_6,  expr_changes = expr_changes_6mo,  expr_age = 6,  pheno_age = 14),
+  list(eligible_genes = eligible_genes_14, expr_changes = expr_changes_14mo, expr_age = 14, pheno_age = 14)
+)
+
+all_cor <- list()
+
+# Outer loop: each comparison set (early vs prolonged amyloid)
+for (comp in comparison_sets) {
+
+  # Gene/cluster/sex groups to test come directly from eligible genes
+  groups <- comp$eligible_genes
+  n_groups <- nrow(groups)
+  
+  cur_5x_vs_ntg_expr_change = comp$expr_changes
+  
+  # Inner loop: each phenotype variable
+  for (pheno_var in phenotype_vars) {
+    cor_col <- if (pheno_var == "Weight") "Weight_pct" else pheno_var
+
+    # Attach phenotype change to expression changes for this variable
+    expr_change <- cur_5x_vs_ntg_expr_change %>%
+      left_join(pheno_changes_14 %>% dplyr::select(strain, sex, pheno_val = all_of(cor_col)),
+                by = c("strain", "sex")) %>%
+      filter(!is.na(pheno_val), !is.na(log_expr_change))
+    
+    
+    # Pre-allocate result vectors - should be 1 for each gene/phenotype comparison (so 1 for each row in groups)
+    out_r       <- rep(NA_real_, n_groups)
+    out_p       <- rep(NA_real_, n_groups)
+    out_ci_low  <- rep(NA_real_, n_groups)
+    out_ci_high <- rep(NA_real_, n_groups)
+    out_n       <- integer(n_groups)
+    out_plot_data <- vector("list", n_groups) #store plotting data
+    
+    for (i in seq_len(n_groups)) {
+      # Subset to strains for this sex/cluster/gene group
+      group_data <- expr_change %>%
+        filter(sex == groups$sex[i], cluster == groups$cluster[i], gene == groups$gene[i])
+      out_plot_data[[i]] = group_data
+      out_n[i] <- n_distinct(group_data$strain)
+      
+      
+      # Check if min number of strains for both expr and phenotype for this comparison
+      if (out_n[i] < min_strains_for_cor) next
+
+      x <- group_data$log_expr_change  # transcriptomic change (5XFAD - Ntg)
+      y <- group_data$pheno_val        # phenotype change (5XFAD - Ntg)
+
+      # Skip if either variable has zero variance (cor undefined)
+      if (var(x, na.rm = TRUE) == 0 || var(y, na.rm = TRUE) == 0) next
+
+      res <- cor.test(x, y, method = "pearson")
+      out_r[i]       <- unname(res$estimate)
+      out_p[i]       <- res$p.value
+      out_ci_low[i]  <- res$conf.int[1]
+      out_ci_high[i] <- res$conf.int[2]
+    }
+
+    # Assemble results, FDR-correct within each sex/cluster
+    key <- paste0(pheno_var, "_pheno", comp$pheno_age, "mo_expr", comp$expr_age, "mo")
+    
+    #compile results
+    results_df = groups %>%
+      mutate(n_strains = out_n, r_value = out_r, ci_low = out_ci_low,
+             ci_high = out_ci_high, p.value = out_p,
+             phenotype = pheno_var, pheno_age = comp$pheno_age, expr_age = comp$expr_age, plotting_data = out_plot_data)
+    
+    all_cor[[key]] <-  results_df
+
+  }
+}
+
+full_results_df = bind_rows(all_cor)
+
+full_results_df = full_results_df %>% 
+      filter(!is.na(r_value)) %>%
+      group_by(sex, cluster,pheno_age,expr_age,phenotype) %>%
+      mutate(fdr = p.adjust(p.value, method = "BH")) %>%
+      ungroup()
+
+
+write_csv(full_results_df %>% select(-plotting_data), "all_transcriptome_phenome_associations_nps_receptors.csv")
+# Hits passing FDR threshold
+fdr_passed <- full_results_df %>% filter(fdr < .1)
+```
+
+
+Plot selected for figure 
+```{r}
+selected_hits <- tribble(
+  ~gene,    ~cluster,                        ~sex,~phenotype,
+  #row1
+  "Prlr",  "23-2_Slc17a6_Fam237a", "Male","Lean.prct",
+  "Prlr", "28_Slc17a6_Adrb1_Drd2",       "Female","Weight",
+  "Prlr","40_Mch",                          "Female","sleep_24hrtotal",
+  #row2
+  "Adcyap1",  "14_Slc17a6_Pthlh", "Male","CFC.PS4",
+  "Adcyap1r1", "10_Slc32a1_Oprk1_Hrh2","Male","Weight",
+  "Adcyap1r1","42_Slc32a1_Qrfprl_Adgra1", "Male","Lean.prct",
+  #row3
+  "Adcyap1",  "23-5_Slc17a6_Npffr2", "Female","CFC.PS4",
+  "Adcyap1r1", "9_Slc17a6_Galr1_Adora1","Female","Weight",
+  "Adcyap1r1","26_Slc17a6_Adra2a", "Female","sleep_24hrtotal",
+  ) %>% mutate(plot_index = row_number())
+
+# find hits in the results table (may appear in multiple phenotype/age combos)
+selected_rows <- fdr_passed %>%
+  inner_join(selected_hits, by = c("gene", "cluster", "sex","phenotype")) 
+
+message(nrow(selected_rows), " rows matched across phenotypes/ages")
+selected_rows = selected_rows %>% arrange(plot_index)
+
+pheno_label <- function(pheno_var) {
+  switch(pheno_var,
+    "Weight"                 = "Weight % Change",
+    "Lean.prct"              = "Change in Lean Mass Percent",
+    "CFC.PS4"                = "Change in CFA",
+    "Sensorimotor_composite" = "Change in Sensorimotor",
+    "sleep_24hrtotal"        = "Change in hours slept",
+    paste0("Change in ", pheno_var)
+  )
+}
+
+plots <- list()
+for (i in seq_len(nrow(selected_rows))) {
+  
+  
+  row <- selected_rows[i, ]
+  
+  y_axis_pheno_label <- pheno_label(row$phenotype)
+
+  df_plot <- selected_rows$plotting_data[[i]] %>%
+    filter(!is.na(log_expr_change)) %>% 
+    filter(!is.na(pheno_val))
+
+  xlab =  paste0("Log1p expr change (5XFAD - Ntg ", row$expr_age, " mo)")
+    
+  ylab = paste0(y_axis_pheno_label, " (5XFAD - Ntg ", row$pheno_age, " mo)")
+  
+  plot_title = paste0(row$gene, " | ", row$cluster, " | ", row$sex)
+  
+  r_val = round(row$r_value,2)
+  
+  fdr_val <- round(row$fdr, 3)
+  
+  p <- ggplot(df_plot, aes(x = log_expr_change, y = pheno_val, label = strain)) +
+    geom_point(size = 3, color = "#4B3494") +
+    geom_smooth(method = "lm", se = TRUE, color = "#FBAD35", fill = "#FBAD35", alpha = 0.15) +
+    geom_text_repel(size = 3, max.overlaps = 15) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    annotate("text", x = Inf, y = Inf,
+         label = paste0("r = ", r_val, "\nFDR = ", fdr_val),
+         hjust = 1.1, vjust = 1.5, size = 3.5, fontface = "bold") +
+    theme_bw(base_size = 11) +
+    theme(plot.title = element_text(face = "bold.italic", size = 11),
+          axis.title = element_text(face = "bold")) +
+    labs(title = plot_title,
+         x = xlab,
+         y = ylab)
+  
+  plots[[length(plots) + 1]] <- p
+}
+
+message(length(plots), " panels to plot")
+
+n_cols <- 3
+n_rows <- 3
+
+combined <- wrap_plots(plots, nrow = 3,byrow = T) 
+ggsave("selected_gene_cluster_hits.pdf",
+       combined,
+       width = 15, height = 15,
+       limitsize = FALSE)
+
+```
+
+```
